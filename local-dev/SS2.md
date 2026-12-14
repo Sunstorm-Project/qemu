@@ -46,13 +46,13 @@ an available graphical backend. The serial installer works without FCode.
 toke -o sbus-gx.fc hw/display/sbus-gx.fth
 export QEMU_SS2_GX_FCODE="$PWD/sbus-gx.fc"
 python3 local-dev/ss2-smoke.py
-SS2_DISPLAY=gtk bash local-dev/ss2.sh
+SS2_DISPLAY=sdl bash local-dev/ss2.sh
 ```
 
 The smoke test uses synthetic firmware and checks ESP reads across
 noncontiguous DVMA pages. With FCode it also checks GX identification,
 palette, drawing, blitting and font writes. The GX firmware console has
-rendered the OpenBoot banner. Xsun and full acceleration remain unverified.
+rendered the OpenBoot banner. Xsun has reached the CDE login screen and desktop. Full acceleration remains unverified.
 
 Known limitations include a level 14 POST interrupt failure or cache tag
 failure depending on timing, incomplete virtual cache behavior, unreliable
@@ -115,9 +115,28 @@ guest after the test. Its default host format here is 44100 Hz signed
 The codec buffers 32 ms before starting playback, flushes shorter clips
 on guest stop, and limits delayed interrupt requests to 256 samples.
 
-## Desktop status
+## CDE 1.0.2 on the SPARC Desktop 1.1 CD
 
-The tested installation includes OpenWindows, Xsun and SUNWdtcor.
-It has no /usr/dt/bin/dtlogin or dtlogin startup script. Booting the
-serial profile reaches a console login. GX graphics still require the
-optional FCode and separate desktop validation.
+The Solaris 2.5.1 Developer System Support installation includes OpenWindows,
+Xsun and SUNWdtcor. The separate desktop CD supplies the login manager.
+Start with a cleanly halted private copy of the installed disk. Set SS2_ISO
+to the Desktop 1.1 disc, leave QEMU_SS2_GX_FCODE unset for serial login
+and boot the disk. Verify the CD and the space on /export/home first.
+The lab's default /usr partition only had 30 MB free.
+
+```sh
+cd /cdrom/cdrom0/CDE/sparc
+./install-cde -loc /export/home/cde -dev
+ls -ld /usr/dt /etc/rc2.d/S99dtlogin /usr/dt/bin/dtlogin
+ldd /usr/dt/bin/dtlogin
+pkginfo -l SUNWdtbas
+cd /
+halt
+```
+
+Sun's installer installed 20 packages, created the /usr/dt link to
+/export/home/cde and enabled dtlogin. Keep that filesystem mounted at
+startup. After halt, quit QEMU, unset SS2_ISO and enable the GX FCode as described above.
+At the graphical OpenBoot prompt use `b disk -rv` for initial device
+reconfiguration. Solaris identified cgsix0 in SBus slot 1, revision 8,
+1152x900 with 1 MB of framebuffer memory.
