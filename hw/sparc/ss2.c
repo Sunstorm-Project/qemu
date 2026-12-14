@@ -7,7 +7,6 @@
 #include "hw/core/irq.h"
 #include "sun4-common.h"
 #include "sun4c.h"
-#include "am79c30-probe.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "hw/block/fdc.h"
@@ -17,6 +16,7 @@
 #include "hw/nvram/sun_nvram.h"
 #include "hw/rtc/m48t59.h"
 #include "system/reset.h"
+#include "system/runstate.h"
 #include "system/system.h"
 #include "../display/sbus-gx.h"
 
@@ -46,6 +46,30 @@ static const MemoryRegionOps ss2_aux_ops = {
     .write = ss2_aux_write,
     .endianness = DEVICE_BIG_ENDIAN,
 };
+
+typedef struct SS2Nvram {
+    Nvram *device;
+    char *image;
+    char *path;
+} SS2Nvram;
+
+static void ss2_save_nvram(void *opaque, bool running, RunState state)
+{
+    SS2Nvram *nv = opaque;
+    NvramClass *k = NVRAM_GET_CLASS(nv->device);
+    g_autoptr(GError) error = NULL;
+
+    if (running) {
+        return;
+    }
+    /* Keep the original eight RTC bytes outside the firmware settings. */
+    for (unsigned i = 0; i < 0x7f8; i++) {
+        nv->image[i] = (k->read)(nv->device, i);
+    }
+    if (!g_file_set_contents(nv->path, nv->image, 2048, &error)) {
+        error_report("SS-2 NVRAM save failed: %s", error->message);
+    }
+}
 
 static void ss2_reset(void *opaque)
 {
@@ -96,7 +120,8 @@ static void ss2_init(MachineState *ms)
     }
     memory_region_init_io(&aux->region, NULL, &ss2_aux_ops, aux, "ss2.aux", 1);
     memory_region_add_subregion(get_system_memory(), 0x17400003, &aux->region);
-    amd7930_probe_init(0x17201000);
+    sysbus_create_simple("am79c30", 0x17201000,
+                         qemu_allocate_irq(sun4_cpu_set_irq, cpu, 13));
     sun4c_lance_init(cpu, 0x18c00000, 5);
     sun4c_scsi_init(cpu, 0x18400000, 0x18800000, 3);
     sbus_gx_init(0x1a000000, qemu_allocate_irq(sun4_cpu_set_irq, cpu, 9));
@@ -119,6 +144,14 @@ static void ss2_init(MachineState *ms)
         }
         for (int i = 0; i < 0x7f8; i++) {
             (k->write)(nv, i, (uint8_t)image[i]);
+        }
+        if (g_strcmp0(getenv("QEMU_SS2_SAVE_NVRAM"), "1") == 0) {
+            SS2Nvram *save = g_new0(SS2Nvram, 1);
+
+            save->device = nv;
+            save->image = g_steal_pointer(&image);
+            save->path = g_strdup(path);
+            qemu_add_vm_change_state_handler(ss2_save_nvram, save);
         }
     }
     dev = qdev_new(TYPE_ESCC);

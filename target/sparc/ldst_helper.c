@@ -848,7 +848,12 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
     CPUState *cs = env_cpu(env);
 
     do_check_align(env, addr, size - 1, GETPC());
-    if (env->sun4c && asi >= 2 && asi <= 7) {
+    if (env->sun4c && ((asi >= ASI_HWFLUSHSEG && asi <= ASI_HWFLUSHCONTEXT) ||
+                       (asi >= ASI_FLUSHSEG && asi <= 0xf))) {
+        sun4c_flush(env->sun4c, addr, asi);
+        return;
+    }
+    if (env->sun4c && asi >= 2 && asi <= 4) {
         sun4c_asi(cs, env->sun4c, addr, asi, true, val);
         tlb_flush(cs);
         return;

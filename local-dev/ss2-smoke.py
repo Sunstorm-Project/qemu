@@ -9,11 +9,15 @@ import time
 
 def check(qemu, rom, cd):
     args = [qemu, "-M", "SS-2", "-bios", str(rom), "-nodefaults",
-            "-display", "none", "-qtest", "stdio", "-qtest-log", "/dev/null",
+            "-display", "none", "-audiodev", "none,id=snd",
+            "-global", "am79c30.audiodev=snd", "-qtest", "stdio", "-qtest-log", "/dev/null",
             "-drive", f"if=none,id=cd,readonly=on,file={cd},format=raw",
             "-device", "scsi-cd,drive=cd,scsi-id=6,logical_block_size=512,"
             "physical_block_size=512,scsi_version=2,quirk_mode_sense_rom_use_dbd=on"]
-    p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    nvram = rom.with_suffix(".nv")
+    nvram.write_bytes(bytes(2040) + b"RTC-KEEP")
+    env = dict(os.environ, QEMU_NVRAM_FILE=str(nvram), QEMU_SS2_SAVE_NVRAM="1")
+    p = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          text=True)
 
     def command(line):
@@ -34,12 +38,17 @@ def check(qemu, rom, cd):
             if time.monotonic() >= deadline:
                 raise TimeoutError("SS-2 test firmware did not initialize DVMA")
             time.sleep(0.01)
+        assert command("readl 0x4004") == 0x80000
+        assert command("readl 0x4008") == 0
+        print("PASS: sun4c page flush invalidated a diagnostic VAC tag")
         # Solaris touches the AMD command port during /devices setup.
         command("writeb 0x17201000 0x21")
         command("writeb 0x17201001 0x42")
         assert command("readb 0x17201000") == 0
         assert command("readb 0x17201001") == 0x42
         print("PASS: Am79C30 idle status and register probe")
+        command("writeb 0x120007d9 0x55")
+        assert command("readb 0x120007d9") == 0x55
         write(3, 2)
         write(3, 0)
         write(8, 7)
@@ -83,6 +92,9 @@ def check(qemu, rom, cd):
     finally:
         p.terminate()
         p.wait(timeout=5)
+    saved = nvram.read_bytes()
+    assert saved[0x7d9] == 0x55 and saved[2040:] == b"RTC-KEEP"
+    print("PASS: NVRAM saved without overwriting RTC bytes")
 
 
 def check_gx(command):
@@ -133,7 +145,12 @@ if __name__ == "__main__":
         # ASI 4. Signal readiness by writing 1 to frame 4, then spin.
         code = (0x03300000, 0x82106001, 0xc2a00080, 0x05000004,
                 0x82106002, 0xc2a08080, 0x05000010, 0x03300000,
-                0x82106004, 0xc2a08080, 0x82102001, 0xc2208000,
+                0x82106004, 0xc2a08080,
+                # Write a valid context-zero tag via ASI 2. Store the tag
+                # before and after the ASI 6 flush in frame 4.
+                0x07200000, 0x09000200, 0xc8a0c040, 0xc880c040,
+                0xc820a004, 0xc0a000c0, 0xc880c040, 0xc820a008,
+                0x82102001, 0xc2208000,
                 0x10800000, 0x01000000)
         rom.write_bytes(struct.pack(f">{len(code)}I", *code))
         check(os.getenv("QEMU_SPARC", "qemu-system-sparc"), rom, cd)

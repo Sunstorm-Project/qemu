@@ -1,5 +1,37 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* sun4c reuses the ASIs that sun4m assigns to SRMMU diagnostics. */
+/* Hardware flushes scan one 4 KiB slice. Software flushes select a line. */
+static void sun4c_flush(Sun4cMMU *m, uint32_t va, int asi)
+{
+    unsigned start = (va >> 5) & 2047;
+    unsigned count = 1;
+    uint32_t mask = 0;
+    uint32_t context = (m->context & 15) << 22;
+
+    if (asi == 0xf) {
+        start = 0;
+        count = ARRAY_SIZE(m->tags);
+    } else if (asi <= ASI_HWFLUSHCONTEXT) {
+        start &= ~127u;
+        count = 128;
+    }
+    if (asi == ASI_HWFLUSHSEG || asi == ASI_FLUSHSEG) {
+        mask = 0xfff0;
+    } else if (asi == ASI_HWFLUSHPAGE || asi == ASI_FLUSHPG) {
+        mask = 0xfffc;
+    }
+    for (unsigned i = start; i < start + count; i++) {
+        uint32_t tag = m->tags[i];
+        bool supervisor = tag & 0x00100000;
+        bool same_context = (tag & 0x03c00000) == context;
+
+        if (asi == 0xf || ((supervisor ? mask != 0 : same_context) &&
+                           !((tag ^ (va >> 14)) & mask))) {
+            m->tags[i] &= ~0x00080000;
+        }
+    }
+}
+
 static uint32_t sun4c_asi(CPUState *cs, Sun4cMMU *m, uint32_t va, int asi,
                           bool store, uint32_t value)
 {

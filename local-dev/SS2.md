@@ -20,7 +20,9 @@ bash local-dev/ss2.sh
 Use a 2048-byte MAME sun4_75 seed initialized with v29 and default disk
 boot settings. The helper assumes this layout. The tested PROM SHA-1 is
 ef26afafa2800b8e2e5e994b3a76ca17ce1314b1. QEMU imports the first 2040
-bytes at startup. Changes inside OpenBoot do not persist. No vendor ROM,
+bytes at startup. By default the seed is read-only.
+To persist changes on VM stop, point QEMU_NVRAM_FILE at a private writable
+copy and export QEMU_SS2_SAVE_NVRAM=1. Never share it between running VMs. No vendor ROM,
 NVRAM, installation media or installed disk is included.
 
 At the > prompt enter `b cdrom -v`. Select VT100, standalone, no name
@@ -55,8 +57,7 @@ rendered the OpenBoot banner. Xsun and full acceleration remain unverified.
 Known limitations include a level 14 POST interrupt failure or cache tag
 failure depending on timing, incomplete virtual cache behavior, unreliable
 warm reset and incorrect initial clock. Set the date during installation.
-The AMD Am79C30 supports register probing only. There is no sample clock,
-audio transfer or interrupt generation. No Sunstorm packages
+No Sunstorm packages
 have been qualified for this platform.
 
 ## Disk boot verification
@@ -74,3 +75,34 @@ ping 10.0.2.2 3
 
 The guest returned `10.0.2.2 is alive`. No host forwarding, external routing
 or persistent guest network configuration was needed for this check.
+
+## Audio
+
+Use `SS2_AUDIO=coreaudio bash local-dev/ss2.sh` for Mac playback.
+For file capture use `SS2_AUDIO=wav,path=ss2.wav,out.frequency=8000,out.channels=2`.
+The chip supplies 8 kHz mono. Stereo host output avoids double gain when
+the QEMU mixer sums left and right into a single output channel.
+Without an audio backend the guest can still service the codec interrupts.
+
+The Am79C30 uses PIL 13 and accepts G.711 µ-law and A-law samples. The
+playback path supports mute. Recording returns silence. Programmable gain,
+tone generation and ISDN are not implemented.
+
+Run `python3 local-dev/ss2-audio-test.py` with QEMU_SPARC set to check
+interrupt timing and PCM without Solaris. For the installed guest, use
+the stereo WAV settings above and run the following in an empty guest
+directory. This is a 1 kHz test tone. Use file output to avoid a loud tone.
+
+```sh
+/usr/bin/printf '\377\237\217\237\377\037\017\037' >wave
+for i in 1 2 3 4 5 6 7 8 9 10; do cat wave wave >w; mv w wave; done
+cat wave >/dev/audio
+```
+
+After a clean guest halt and monitor quit, run
+`python3 local-dev/ss2-check-tone.py ss2.wav verified.wav`. This checks all
+8192 sample pairs and writes a separate WAV with finalized RIFF lengths.
+The first test with the register-only device blocked on close. Solaris
+completed the same write with the codec enabled. File playback passed.
+CoreAudio needs an accessible host output device, which was unavailable
+in the test session. Real-time speaker performance remains unverified.
