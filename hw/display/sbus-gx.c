@@ -10,6 +10,7 @@
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "hw/core/irq.h"
 #include "hw/core/loader.h"
 #include "ui/console.h"
@@ -24,10 +25,15 @@ enum {
     FBC = 0x700000, TEC = 0x701000, FB = 0x800000,
     MISC = 0x818, CURSOR = 0x8fc, CURSOR_A = 0x900, CURSOR_B = 0x980,
     VIDEO = 0x400, INT_EN = 0x20, INT_PENDING = 0x10,
+    MODE = 0x04, DATA_MASK = 0x60000, COLOR8 = 0x20000,
     X0 = 0x80, Y0 = 0x84, X1 = 0x90, Y1 = 0x94,
     X2 = 0xa0, Y2 = 0xa4, X3 = 0xb0, Y3 = 0xb4,
-    INCX = 0xd0, INCY = 0xd4, FG = 0x100, BG = 0x104,
-    PLANEMASK = 0x10c, RECT_X = 0x900, RECT_Y = 0x904,
+    OFFX = 0xc0, OFFY = 0xc4, INCX = 0xd0, INCY = 0xd4,
+    FG = 0x100, BG = 0x104,
+    ALU = 0x108, PLANEMASK = 0x10c, PIXELMASK = 0x110,
+    ALIGNMENT = 0x11c, PATTERN = 0x120,
+    POINT_X = 0x800, LINE_X = 0x840, TRI_X = 0x880, QUAD_X = 0x8c0,
+    RECT_X = 0x900, RECT_Y = 0x904, REL_X = 0x910, REL_Y = 0x914,
 };
 
 struct SBusGX {
@@ -35,12 +41,14 @@ struct SBusGX {
     MemoryRegion slot, rom, regs, vram;
     QemuConsole *con;
     qemu_irq irq;
+    QEMUTimer vblank;
     uint8_t *pixels;
     uint32_t fbc[1024], thc[1024], tec[1024], fhc;
     uint32_t palette[256], overlay[4];
     uint8_t index, component, control[256];
-    bool refresh, first_corner;
-    int16_t left, top;
+    bool refresh, drawn, y_written;
+    int vx[4], vy[4];
+    unsigned vertices, primitive;
 };
 
 #define REG(s, off) ((s)->fbc[(off) / 4])
@@ -50,6 +58,16 @@ static void gx_invalidate(void *opaque)
 {
     SBusGX *s = opaque;
     s->refresh = true;
+}
+
+/* Palette updates in the Solaris driver wait for vertical retrace even
+ * when no host display listener is polling the framebuffer. */
+static void gx_retrace(void *opaque)
+{
+    SBusGX *s = opaque;
+
+    THC_REG(s, MISC) |= INT_PENDING;
+    qemu_irq_raise(s->irq);
 }
 
 static void gx_update(void *opaque)
@@ -62,10 +80,6 @@ static void gx_update(void *opaque)
     DirtyBitmapSnapshot *snap;
     int first = HEIGHT, last = -1;
 
-    if (misc & INT_EN) {
-        THC_REG(s, MISC) |= INT_PENDING;
-        qemu_irq_raise(s->irq);
-    }
     if (surface_bits_per_pixel(surface) != 32) {
         return;
     }
@@ -149,8 +163,35 @@ static uint8_t gx_dac(SBusGX *s, unsigned port, uint8_t val, bool store)
     return result;
 }
 
+/* Four inputs index the ALU truth table independently for each plane. */
+static uint8_t gx_rop(SBusGX *s, uint8_t src, uint8_t dst)
+{
+    uint16_t op = REG(s, ALU);
+    uint8_t fg = REG(s, FG), bg = REG(s, BG);
+    uint8_t result = 0;
+
+    switch (op) {
+    case 0xcccc:
+        return src;
+    case 0xff00:
+        return fg;
+    case 0xee22:
+        return (fg & src) | (dst & ~src);
+    case 0xfc30:
+        return (fg & src) | (bg & ~src);
+    }
+    for (int bit = 0; bit < 8; bit++) {
+        unsigned index = (((fg >> bit) & 1) << 3) |
+                         (((bg >> bit) & 1) << 2) |
+                         (((src >> bit) & 1) << 1) | ((dst >> bit) & 1);
+        result |= ((op >> index) & 1) << bit;
+    }
+    return result;
+}
+
 static void gx_pixel(SBusGX *s, int x, int y, uint8_t value)
 {
+    uint32_t alu = REG(s, ALU);
     uint8_t mask = REG(s, PLANEMASK);
     uint8_t *p;
 
@@ -160,6 +201,20 @@ static void gx_pixel(SBusGX *s, int x, int y, uint8_t value)
         return;
     }
     p = &s->pixels[y * WIDTH + x];
+    if (alu) {
+        unsigned pm = (alu >> 28) & 3;
+        if (pm == 1 || (pm == 3 && !(REG(s, PIXELMASK) &
+                                     (1u << (31 - (x & 31)))))) {
+            return;
+        }
+        if ((alu >> 30) == 1) {
+            return;
+        }
+        if ((alu >> 30) == 2) {
+            mask = 0xff;
+        }
+        value = gx_rop(s, value, *p);
+    }
     *p = (*p & ~mask) | (value & mask);
 }
 
@@ -186,30 +241,199 @@ static void gx_blit(SBusGX *s)
     memory_region_set_dirty(&s->vram, dy * WIDTH, h * WIDTH);
 }
 
-static void gx_fbc_write(SBusGX *s, unsigned off, uint32_t val)
+/* Stipple rows are packed in adjacent halfwords, high row first. */
+static uint8_t gx_pattern(SBusGX *s, int x, int y)
 {
-    REG(s, off) = val;
-    if (off == RECT_X) {
-        int x = (int16_t)val, y = (int16_t)REG(s, RECT_Y);
-        if (!s->first_corner) {
-            s->left = x;
-            s->top = y;
-            s->first_corner = true;
-            return;
+    unsigned align = REG(s, ALIGNMENT);
+
+    switch ((REG(s, ALU) >> 26) & 3) {
+    case 1:
+        return 0;
+    case 2:
+        return 0xff;
+    case 3:
+        x = (x - (int)(align >> 16)) & 15;
+        y = (y - (int)(align & 0xffff)) & 15;
+        return (REG(s, PATTERN + 4 * (y / 2)) >> (31 - 16 * (y & 1) - x)) & 1
+               ? 0xff : 0;
+    default:
+        return REG(s, FG);
+    }
+}
+
+/* Xsun draws widget borders as pairs of indexed line vertices. */
+static void gx_line(SBusGX *s)
+{
+    int x = s->vx[1], y = s->vy[1];
+    int x0 = s->vx[0], y0 = s->vy[0];
+    int dx = abs(x - x0), dy = -abs(y - y0);
+    int sx = x0 < x ? 1 : -1, sy = y0 < y ? 1 : -1;
+    int err = dx + dy;
+    int start = MAX(0, MIN(y0, y)), end = MIN(HEIGHT - 1, MAX(y0, y));
+
+    for (;;) {
+        int twice = err * 2;
+        gx_pixel(s, x0, y0, gx_pattern(s, x0, y0));
+        if (x0 == x && y0 == y) {
+            break;
         }
-        s->first_corner = false;
-        for (int j = MAX(0, s->top); j < MIN(HEIGHT, y); j++) {
-            for (int i = MAX(0, s->left); i < MIN(WIDTH, x); i++) {
-                gx_pixel(s, i, j, REG(s, FG));
+        if (twice >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (twice <= dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+    if (end >= start) {
+        memory_region_set_dirty(&s->vram, start * WIDTH, (end - start + 1) * WIDTH);
+    }
+}
+
+/* Even-odd scan conversion, with the top and left edges included. */
+static void gx_polygon(SBusGX *s, unsigned sides)
+{
+    int top = HEIGHT, bottom = 0;
+
+    for (unsigned i = 0; i < sides; i++) {
+        top = MIN(top, s->vy[i]);
+        bottom = MAX(bottom, s->vy[i]);
+    }
+    top = MAX(0, top);
+    bottom = MIN(HEIGHT, bottom);
+    for (int row = top; row < bottom; row++) {
+        int cross[4], n = 0;
+
+        for (unsigned i = 0; i < sides; i++) {
+            unsigned j = (i + 1) % sides;
+            int y0 = s->vy[i], y1 = s->vy[j];
+
+            if ((row < y0) != (row < y1)) {
+                int64_t dx = s->vx[j] - s->vx[i];
+                int col = s->vx[i] + dx * (row - y0) / (y1 - y0);
+                int k = n++;
+
+                while (k && cross[k - 1] > col) {
+                    cross[k] = cross[k - 1];
+                    k--;
+                }
+                cross[k] = col;
             }
         }
-        memory_region_set_dirty(&s->vram, 0, MiB);
+        for (int i = 0; i + 1 < n; i += 2) {
+            int end = MIN(WIDTH, cross[i + 1]);
+            for (int col = MAX(0, cross[i]); col < end; col++) {
+                gx_pixel(s, col, row, gx_pattern(s, col, row));
+            }
+        }
+    }
+    if (bottom > top) {
+        memory_region_set_dirty(&s->vram, top * WIDTH, (bottom - top) * WIDTH);
+    }
+}
+
+/* Xsun queues vertices, then reads DRAW once for each clip rectangle.
+ * A primitive outside the visible region can be abandoned without a read.
+ * The X register selects the primitive; POINT can start any vertex list.
+ */
+static void gx_vertex(SBusGX *s, unsigned off, int16_t value)
+{
+    int x = value, y = (int16_t)REG(s, off + 4);
+    unsigned op = off == REL_X ? RECT_X : off;
+    unsigned needed = op == RECT_X ? 2 : 1 + (op - POINT_X) / 0x40;
+
+    if (s->drawn || s->vertices >= needed ||
+        (s->primitive != op && s->primitive != POINT_X)) {
+        s->vertices = 0;
+    }
+    if (off == REL_X && s->vertices) {
+        x += s->vx[0];
+        y += s->vy[0];
+    } else {
+        x += (int16_t)REG(s, OFFX);
+        y += (int16_t)REG(s, OFFY);
+        if (!s->y_written && op == RECT_X && s->vertices) {
+            /* A point followed by only RECT_X describes a scanline. */
+            y = s->vy[0] + 1;
+        }
+    }
+    s->vx[s->vertices] = x;
+    s->vy[s->vertices++] = y;
+    s->primitive = op;
+    s->drawn = s->y_written = false;
+}
+
+static void gx_draw(SBusGX *s)
+{
+    int x = s->vx[0], y = s->vy[0];
+
+    s->drawn = true;
+    switch (s->primitive) {
+    case POINT_X:
+        if ((unsigned)x < WIDTH && (unsigned)y < HEIGHT) {
+            gx_pixel(s, x, y, gx_pattern(s, x, y));
+            memory_region_set_dirty(&s->vram, y * WIDTH + x, 1);
+        }
+        break;
+    case LINE_X:
+        if (s->vertices == 2) {
+            gx_line(s);
+        }
+        break;
+    case TRI_X:
+    case QUAD_X:
+        if (s->vertices == (s->primitive == TRI_X ? 3 : 4)) {
+            gx_polygon(s, s->vertices);
+        }
+        break;
+    case RECT_X:
+        if (s->vertices == 2) {
+            int top = MAX(0, y), bottom = MIN(HEIGHT, s->vy[1]);
+            int left = MAX(0, x), right = MIN(WIDTH, s->vx[1]);
+
+            for (int j = top; j < bottom; j++) {
+                for (int i = left; i < right; i++) {
+                    gx_pixel(s, i, j, gx_pattern(s, i, j));
+                }
+            }
+            if (bottom > top) {
+                memory_region_set_dirty(&s->vram, top * WIDTH,
+                                        (bottom - top) * WIDTH);
+            }
+        }
+        break;
+    }
+}
+
+static void gx_fbc_write(SBusGX *s, unsigned off, uint32_t val)
+{
+    if (off == MODE && !(val & DATA_MASK)) {
+        /* Data mode zero means leave the previous pixel format alone. */
+        val |= REG(s, MODE) & DATA_MASK;
+    }
+    REG(s, off) = val;
+    if (off == POINT_X || off == LINE_X || off == TRI_X || off == QUAD_X ||
+        off == RECT_X || off == REL_X) {
+        gx_vertex(s, off, val);
+    } else if (off == RECT_Y || off == REL_Y) {
+        s->y_written = true;
     } else if (off == 0x1c) {
         int x = (int16_t)REG(s, X0), y = (int16_t)REG(s, Y0);
         int width = (int16_t)REG(s, X1) - x + 1;
+        bool packed = (REG(s, MODE) & DATA_MASK) == COLOR8;
 
-        for (int i = 0; i < MIN(width, 32); i++) {
-            gx_pixel(s, x + i, y, REG(s, val & (1u << (31 - i)) ? FG : BG));
+        /* The font port also streams four big-endian pixels in COLOR8. */
+        for (int i = 0; i < MIN(width, packed ? 4 : 32); i++) {
+            uint8_t color;
+
+            if (packed) {
+                color = val >> (24 - i * 8);
+            } else {
+                bool set = val & (1u << (31 - i));
+                color = REG(s, ALU) ? (set ? 0xff : 0) : REG(s, set ? FG : BG);
+            }
+            gx_pixel(s, x + i, y, color);
         }
         if ((unsigned)y < HEIGHT) {
             memory_region_set_dirty(&s->vram, y * WIDTH, WIDTH);
@@ -217,6 +441,7 @@ static void gx_fbc_write(SBusGX *s, unsigned off, uint32_t val)
         REG(s, X0) += REG(s, INCX);
         REG(s, X1) += REG(s, INCX);
         REG(s, Y0) += REG(s, INCY);
+        REG(s, Y1) += REG(s, INCY);
     }
 }
 
@@ -237,7 +462,11 @@ static uint64_t gx_read(void *opaque, hwaddr addr, unsigned size)
             gx_blit(s);
             return 0;
         }
-        if (off == 0x14 || off == 0x10) {
+        if (off == 0x14) {
+            gx_draw(s);
+            return 0;
+        }
+        if (off == 0x10) {
             return 0;
         }
         return REG(s, off);
@@ -267,9 +496,15 @@ static void gx_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         if (off == MISC) {
             uint32_t pending = THC_REG(s, MISC) & INT_PENDING & ~val;
             val = (val & ~INT_PENDING) | pending;
-            if (!pending || !(val & INT_EN)) {
-                qemu_irq_lower(s->irq);
+            if ((val & INT_EN) && !pending) {
+                if (!timer_pending(&s->vblank)) {
+                    timer_mod(&s->vblank, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                              NANOSECONDS_PER_SECOND / 66);
+                }
+            } else {
+                timer_del(&s->vblank);
             }
+            qemu_set_irq(s->irq, pending && (val & INT_EN));
         }
         THC_REG(s, off) = val;
         s->refresh = true;
@@ -306,13 +541,16 @@ static void gx_reset(DeviceState *dev)
     s->palette[0] = 0xffffff;
     s->palette[1] = 0x6441b4;
     s->overlay[1] = 0xffffff;
-    s->first_corner = false;
+    s->drawn = s->y_written = false;
+    s->vertices = s->primitive = 0;
     THC_REG(s, MISC) = VIDEO | 0x80;
     THC_REG(s, CURSOR) = 0xffe0ffe0;
     REG(s, PLANEMASK) = 255;
+    REG(s, PIXELMASK) = UINT32_MAX;
     REG(s, 0xf0) = WIDTH - 1;
     REG(s, 0xf4) = HEIGHT - 1;
     s->refresh = true;
+    timer_del(&s->vblank);
     qemu_irq_lower(s->irq);
 }
 
@@ -338,14 +576,24 @@ static void gx_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion(&s->slot, FB, &s->vram);
     sysbus_init_mmio(bus, &s->slot);
     sysbus_init_irq(bus, &s->irq);
+    timer_init_ns(&s->vblank, QEMU_CLOCK_VIRTUAL, gx_retrace, s);
     s->con = graphic_console_init(dev, 0, &gx_ops, s);
     qemu_console_resize(s->con, WIDTH, HEIGHT);
+}
+
+static void gx_unrealize(DeviceState *dev)
+{
+    SBusGX *s = SBUS_GX(dev);
+
+    timer_del(&s->vblank);
+    timer_deinit(&s->vblank);
 }
 
 static void gx_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     dc->realize = gx_realize;
+    dc->unrealize = gx_unrealize;
     device_class_set_legacy_reset(dc, gx_reset);
 }
 

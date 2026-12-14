@@ -114,12 +114,26 @@ def check_gx(command):
     write(0x200000, 0x42000000)
     assert [read(0x200004) >> 24 for _ in range(3)] == [10, 30, 0x64]
 
+    # Xsun waits for a retrace interrupt when updating the colormap.
+    # No display listener or screendump should be needed.
+    write(0x301818, 0x420)
+    deadline = time.monotonic() + 2
+    while not read(0x301818) & 0x10:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("missing headless GX vertical retrace")
+        time.sleep(0.01)
+    write(0x301818, 0x410)
+    assert read(0x301818) == 0x400
+    print("PASS: headless GX retrace interrupt pending and clear")
+
     def wr(reg, v):
         write(0x700000 + reg, v)
+    # Reading DRAW submits indexed geometry with the current clip bounds.
     wr(0x100, 66)
     for xy in [(0, 0), (4, 2)]:
         wr(0x904, xy[1])
         wr(0x900, xy[0])
+    assert read(0x700014) == 0
     assert read(0x800000) == read(0x800480) == 0x42424242
     assert read(0x800004) == 0
     for i, (x, y) in enumerate([(0, 0), (3, 0), (4, 2), (7, 2)]):
@@ -133,7 +147,84 @@ def check_gx(command):
     wr(0x104, 17)
     wr(28, 0xa0000000)
     assert read(0x800000) == 0x42114211
-    print('PASS: FCode, GX revision, palette, rectangle, blit, font')
+    # Xsun reuses the font port for four packed palette indices.
+    wr(0x04, 0x220000)
+    wr(0x80, 8)
+    wr(0x90, 11)
+    wr(0x84, 0)
+    wr(0xd0, 4)
+    wr(0x1c, 0x12345678)
+    wr(0x04, 0)
+    wr(0x1c, 0x9abcdef0)
+    assert read(0x800008) == 0x12345678
+    assert read(0x80000c) == 0x9abcdef0
+    # A relative corner specifies width and height from a nonzero origin.
+    wr(0x904, 1)
+    wr(0x900, 16)
+    wr(0x914, 2)
+    wr(0x910, 4)
+    assert read(0x700014) == 0
+    assert read(0x800490) == read(0x800910) == 0x42424242
+    assert read(0x800494) == read(0x800d90) == 0
+    # Offset a window fill, then paint a transparent glyph over it.
+    wr(0xc0, 32)
+    wr(0xc4, 1)
+    wr(0x108, 0xea80ff00)
+    wr(0x904, 0)
+    wr(0x900, 0)
+    wr(0x914, 1)
+    wr(0x910, 4)
+    assert read(0x700014) == 0
+    assert read(0x8004a0) == 0x42424242
+    wr(0xc0, 0)
+    wr(0xc4, 0)
+    wr(0x04, 0x240000)
+    wr(0x108, 0xea80ee22)
+    wr(0x100, 0x88)
+    wr(0x80, 32)
+    wr(0x90, 35)
+    wr(0x84, 1)
+    wr(0x1c, 0xa0000000)
+    assert read(0x8004a0) == 0x88428842
+    def vertex(port, x, y):
+        wr(port + 4, y)
+        wr(port, x)
+
+    def pixels(x, y):
+        return read(0x800000 + 1152 * y + x)
+
+    wr(0xc0, 100)
+    wr(0xc4, 110)
+    wr(0x108, 0xea80ff00)
+    wr(0x100, 0x35)
+    vertex(0x800, 0, 0)
+    assert read(0x700014) == 0
+    assert pixels(100, 110) == 0x35000000
+    vertex(0x840, 0, 0)
+    vertex(0x840, 3, 0)
+    assert pixels(100, 110) == 0x35000000  # Wait for DRAW.
+    assert read(0x700014) == 0
+    assert pixels(100, 110) == 0x35353535
+    for xy in [(0, 1), (4, 1), (4, 4), (0, 4)]:
+        vertex(0x8c0, *xy)
+    assert read(0x700014) == 0
+    assert pixels(100, 113) == 0x35353535 and pixels(100, 114) == 0
+    for xy in [(0, 4), (4, 4), (0, 8)]:
+        vertex(0x880, *xy)
+    assert read(0x700014) == 0
+    assert pixels(100, 114) == 0x35353535 and pixels(100, 117) == 0x35000000
+    # Xsun can resubmit the same geometry against multiple clip bounds.
+    vertex(0x800, 0, 12)
+    vertex(0x840, 7, 12)
+    wr(0xf0, 103)
+    assert read(0x700014) == 0
+    assert pixels(100, 122) == 0x35353535 and pixels(104, 122) == 0
+    wr(0xe0, 104)
+    wr(0xf0, 107)
+    assert read(0x700014) == 0
+    assert pixels(104, 122) == 0x35353535
+    print("PASS: offsets, transparency, points, lines, polygons and clipping")
+    print("PASS: GX FCode, palette, rectangles, blit, font and COLOR8")
 
 
 if __name__ == "__main__":
