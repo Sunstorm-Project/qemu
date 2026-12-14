@@ -58,3 +58,19 @@ warm reset and incorrect initial clock. Set the date during installation.
 The AMD Am79C30 supports register probing only. There is no sample clock,
 audio transfer or interrupt generation. No Sunstorm packages
 have been qualified for this platform.
+
+## Disk boot verification
+
+With the probe model enabled, Solaris 2.5.1 completed device configuration
+and reached multiuser console login. The installed system reported
+`SunOS sst-ss2 5.5.1 Generic sun4c sparc SUNW,Sun_4_75`.
+Root mounted from c0t3d0s0. With the restricted backend above the following
+commands established two-way connectivity to the QEMU gateway for this boot.
+
+```sh
+ifconfig le0 10.0.2.15 netmask 255.255.255.0 up
+ping 10.0.2.2 3
+```
+
+The guest returned `10.0.2.2 is alive`. No host forwarding, external routing
+or persistent guest network configuration was needed for this check.
