@@ -5838,13 +5838,20 @@ static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     DisasContext *dc = container_of(dcbase, DisasContext, base);
     unsigned int insn;
 
+    insn = translator_ldl_end(cpu_env(cs), &dc->base, dc->pc, MO_BE);
 #if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
-    if (dc->sun4c && (!(dc->pc & 31) || dc->base.num_insns == 1)) {
-        gen_sun4c_vac(dc, tcg_constant_tl(dc->pc), NULL, NULL,
-                      MO_32, MMU_INST_FETCH);
+    if (dc->sun4c) {
+        uint32_t ram_insn = insn;
+
+        if (dc->base.tb->flags & TB_FLAG_VAC_INSN) {
+            insn = dc->base.tb->cs_base >> 32;
+            dc->base.max_insns = 1;
+        }
+        gen_helper_sun4c_fetch(tcg_env, tcg_constant_tl(dc->pc),
+                               tcg_constant_i32(ram_insn),
+                               tcg_constant_i32(insn));
     }
 #endif
-    insn = translator_ldl_end(cpu_env(cs), &dc->base, dc->pc, MO_BE);
     dc->base.pc_next += 4;
 
     if (!decode(dc, insn)) {

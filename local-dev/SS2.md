@@ -71,10 +71,21 @@ keyboard and screen devices. A POST failure or unexpected trap fails the test.
 
 The 64 KiB virtual cache has 32-byte lines. The synthetic smoke test checks
 tag allocation, diagnostic data, byte write-through, a virtual hit after PTE
-invalidation and page flush. Instruction fetches populate shared lines at
-translation block entry and line boundaries. TCG still decodes instructions
-from guest memory, so code modified only through diagnostic cache writes
-is outside this model. PROM timing approximates firmware bus latency.
+invalidation and page flush.
+
+Run `python3 local-dev/ss2-ifetch-test.py` to exercise instruction fetch
+without a vendor ROM. The test rewrites one instruction through the VAC
+diagnostic port at routine entry, inside a block and in a return delay slot.
+It checks that disabling the cache reveals the original RAM word, enabling
+it restores the edited instruction and flushing the line discards the edit.
+
+On mapped cacheable RAM the SS2 checks the current instruction against
+the translated code before executing it. A mismatch returns to dispatch
+with PC and nPC restored. The differing cache word becomes part of the
+translation key for a single instruction. This also covers direct jumps
+between previously translated blocks.
+
+PROM timing approximates firmware bus latency.
 Use the default TCG clock for validation. Explicit icount settings take
 control of timing and can change firmware polling results.
 

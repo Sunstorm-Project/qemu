@@ -22,4 +22,32 @@ static inline uint32_t *sun4c_pte(Sun4cMMU *m, uint32_t va)
     return &m->pte[group][(va >> 12) & 63];
 }
 
+/*
+ * An SS2 VAC hit supplies instruction bytes independently of backing RAM.
+ * Restrict execution to mapped cacheable RAM with the current privilege.
+ */
+static inline bool sun4c_cached_insn(Sun4cMMU *m, uint32_t pc, bool user,
+                                     uint32_t *word, uint32_t *pa)
+{
+    uint32_t tag, pte;
+
+    if ((m->enable & 0x90) != 0x90 || (pc & 3)) {
+        return false;
+    }
+    tag = m->tags[(pc >> 5) & 2047];
+    if ((tag & 0x0008fffc) != (0x80000 | ((pc >> 14) & 0xfffc)) ||
+        ((tag & 0x00100000) ? user :
+         ((tag >> 22) & 15) != (m->context & 15))) {
+        return false;
+    }
+    pte = *sun4c_pte(m, pc);
+    *pa = ((pte & 0xffff) << 12) | (pc & 0xfff);
+    if ((pte & 0x9c000000) != 0x80000000 || (user && (pte & 0x20000000)) ||
+        *pa + 4 > m->ram_size) {
+        return false;
+    }
+    *word = ldl_be_p(m->data + (pc & 0xffff));
+    return true;
+}
+
 #endif

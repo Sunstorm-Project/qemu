@@ -167,6 +167,25 @@ uint64_t helper_sun4c_vac(CPUSPARCState *env, uint32_t va, uint64_t data,
     return value;
 }
 
+/*
+ * Validate at execution time, including chained TBs and delay slots.
+ * A miss fills the unified VAC. A mismatched translation must exit before
+ * the instruction takes effect, restoring both PC and nPC for redispatch.
+ */
+void helper_sun4c_fetch(CPUSPARCState *env, uint32_t pc, uint32_t ram_insn,
+                        uint32_t decoded)
+{
+    uint32_t insn, pa;
+
+    if (!sun4c_cached_insn(env->sun4c, pc, !env->psrs, &insn, &pa)) {
+        helper_sun4c_vac(env, pc, 0, MO_32 | (MMU_INST_FETCH << 8));
+        insn = ram_insn;
+    }
+    if (unlikely(insn != decoded)) {
+        cpu_loop_exit_restore(env_cpu(env), GETPC());
+    }
+}
+
 /* A valid virtual tag can satisfy a load even without a valid PTE. */
 uint64_t helper_sun4c_load(CPUSPARCState *env, uint32_t va, uint32_t oi)
 {

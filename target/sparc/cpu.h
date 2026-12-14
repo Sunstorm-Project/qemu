@@ -770,6 +770,7 @@ trap_state* cpu_tsptr(CPUSPARCState* env);
 #define TB_FLAG_HYPER        (1 << 7)
 #define TB_FLAG_FSR_QNE      (1 << 8)
 #define TB_FLAG_FP_PENDING   (1 << 9)
+#define TB_FLAG_VAC_INSN     (1 << 10)
 #define TB_FLAG_ASI_SHIFT    24
 
 static inline bool tb_fpu_enabled(int tb_flags)
