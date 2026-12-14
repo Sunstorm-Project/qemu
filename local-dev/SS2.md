@@ -25,12 +25,15 @@ To persist changes on VM stop, point QEMU_NVRAM_FILE at a private writable
 copy and export QEMU_SS2_SAVE_NVRAM=1. Never share it between running VMs. No vendor ROM,
 NVRAM, installation media or installed disk is included.
 
-At the > prompt enter `b cdrom -v`. Select VT100, standalone, no name
+OpenBoot normally starts the configured device after POST. At a > prompt enter `b cdrom -v`. Select VT100, standalone, no name
 service and Developer System Support. For an unlabeled new disk the
 installer may drop to a shell. Run `format`, verify the only disk is
 c0t3d0 (target 3), select 0, confirm labeling, quit, then run `suninstall`.
 The CD is target 6 with 512-byte sectors and SCSI-2 mode pages.
-Choose no reboot. Halt cleanly and start a fresh process for `b disk -v`.
+For the first switch from CD to disk, halt cleanly and remove SS2_ISO.
+Generate a new NVRAM file with the same seed and MAC and add `--boot disk`
+to the ss2-nvram.py command. Set QEMU_NVRAM_FILE to the new file.
+Subsequent Solaris `reboot` commands can run inside the same QEMU process.
 
 The wrapper defaults to a disconnected onboard LANCE. For isolated testing
 use the IDPROM MAC and no forwarding rules.
@@ -54,11 +57,28 @@ noncontiguous DVMA pages. With FCode it also checks GX identification,
 palette, drawing, blitting and font writes. The GX firmware console has
 rendered the OpenBoot banner. Xsun has reached the CDE login screen and desktop. Full acceleration remains unverified.
 
-Known limitations include a level 14 POST interrupt failure or cache tag
-failure depending on timing, incomplete virtual cache behavior, unreliable
-warm reset and incorrect initial clock. Set the date during installation.
-No Sunstorm packages
-have been qualified for this platform.
+## POST and reset regression
+
+Run `python3 local-dev/ss2-reset-test.py` with QEMU_SPARC set to exercise
+both timers, interrupt masks, SCSI DMA, AUXIO, parity and RAM retention
+without a vendor ROM.
+
+Set SS2_ROM, QEMU_NVRAM_FILE and QEMU_SPARC as above. Run
+`python3 local-dev/ss2-post-test.py` to check a cold start and two QMP
+resets. The test waits for a fresh OpenBoot banner and boot attempt on
+each pass and attaches no disk. The serial-only console can report missing
+keyboard and screen devices. A POST failure or unexpected trap fails the test.
+
+The 64 KiB virtual cache has 32-byte lines. The synthetic smoke test checks
+tag allocation, diagnostic data, byte write-through, a virtual hit after PTE
+invalidation and page flush. Instruction fetches populate shared lines at
+translation block entry and line boundaries. TCG still decodes instructions
+from guest memory, so code modified only through diagnostic cache writes
+is outside this model. PROM timing approximates firmware bus latency.
+Use the default TCG clock for validation. Explicit icount settings take
+control of timing and can change firmware polling results.
+
+No Sunstorm packages have been qualified for this platform.
 
 ## Disk boot verification
 

@@ -16,7 +16,7 @@ fi
 # Match the SS-4 launcher. Set SS2_AUDIO=none for headless sessions.
 set -- -audio "driver=${SS2_AUDIO:-sdl}" "$@"
 exec "${QEMU_SPARC:-qemu-system-sparc}" -M SS-2 -m 64M -nodefaults \
-    -bios "$SS2_ROM" -rtc clock=vm -no-reboot \
+    -bios "$SS2_ROM" -rtc clock=vm \
     -display "${SS2_DISPLAY:-none}" -serial "${SS2_SERIAL:-stdio}" \
     -drive "if=none,id=hd,file=$SS2_DISK,format=qcow2" \
     -device scsi-hd,drive=hd,scsi-id=3 \

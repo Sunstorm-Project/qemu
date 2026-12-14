@@ -41,6 +41,13 @@ def check(qemu, rom, cd):
         assert command("readl 0x4004") == 0x80000
         assert command("readl 0x4008") == 0
         print("PASS: sun4c page flush invalidated a diagnostic VAC tag")
+        assert command("readl 0x400c") == 0x280000
+        assert command("readl 0x4010") == 0x12345678
+        assert command("readl 0x4014") == 0x1234aa78
+        assert command("readl 0x4018") == 0x1234aa78
+        assert command("readl 0x401c") == 0x1234aa78
+        assert command("readl 0x1000") == 0x1234aa78
+        print("PASS: VAC allocation, byte write-through and virtual hit")
         # Solaris touches the AMD command port during /devices setup.
         command("writeb 0x17201000 0x21")
         command("writeb 0x17201001 0x42")
@@ -241,6 +248,18 @@ if __name__ == "__main__":
                 # before and after the ASI 6 flush in frame 4.
                 0x07200000, 0x09000200, 0xc8a0c040, 0xc880c040,
                 0xc820a004, 0xc0a000c0, 0xc880c040, 0xc820a008,
+                # g5 = SYSENABLE, g6 = diagnostic data. Initialize RAM
+                # before enabling the cache and loading VA zero.
+                0x0b100000, 0x0d240000, 0x09048d15, 0x88112278,
+                0xc8200000, 0x82102010, 0xc2a94040, 0xc8000000,
+                0xc880c040, 0xc820a00c, 0xc8818040, 0xc820a010,
+                # Change byte two. Read the diagnostic word and then
+                # invalidate the PTE. A VAC hit still supplies the word.
+                0x881020aa, 0xc8282002, 0xc8818040, 0xc820a014,
+                0xc8000000, 0xc820a018, 0xc0a00080, 0xc8000000,
+                0xc820a01c, 0xc0a94040,
+                # Restore the mapping for the DVMA tests.
+                0x03300000, 0x82106001, 0xc2a00080,
                 0x82102001, 0xc2208000,
                 0x10800000, 0x01000000)
         rom.write_bytes(struct.pack(f">{len(code)}I", *code))

@@ -2,6 +2,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "cpu.h"
+#include "system/reset.h"
 #include "hw/core/boards.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
@@ -57,6 +58,9 @@ static void sun4c_ram_write(void *opaque, hwaddr addr, uint64_t data, unsigned s
         }
     }
     memory_region_set_dirty(p->ram, addr, size);
+    if (!p->count && !(p->control & 0x20)) {
+        memory_region_set_enabled(&p->overlay, false);
+    }
 }
 
 static const MemoryRegionOps sun4c_ram_ops = {
@@ -85,8 +89,8 @@ static void sun4c_reg_write(void *opaque, hwaddr addr, uint64_t val, unsigned si
         p->memory = val;
     } else {
         p->control = val;
-        memory_region_set_enabled(&p->overlay, (val & 0x20) ||
-                                  ((val & 0x10) && p->count));
+        /* Repairs while parity checking is off must still clear bad bits. */
+        memory_region_set_enabled(&p->overlay, (val & 0x20) || p->count);
     }
 }
 
@@ -95,6 +99,16 @@ static const MemoryRegionOps sun4c_reg_ops = {
     .write = sun4c_reg_write,
     .endianness = DEVICE_BIG_ENDIAN,
 };
+
+static void sun4c_parity_reset(void *opaque)
+{
+    Sun4cParity *p = opaque;
+
+    p->control = p->memory = 0;
+    p->count = 0;
+    bitmap_zero(p->bad, memory_region_size(p->ram));
+    memory_region_set_enabled(&p->overlay, false);
+}
 
 void sun4c_parity_init(MachineState *ms, Sun4cMMU *mmu, hwaddr base)
 {
@@ -110,4 +124,5 @@ void sun4c_parity_init(MachineState *ms, Sun4cMMU *mmu, hwaddr base)
     memory_region_add_subregion_overlap(get_system_memory(), 0, &p->overlay, 1);
     memory_region_init_io(&p->registers, NULL, &sun4c_reg_ops, p, "sun4c.parity", 8);
     memory_region_add_subregion(get_system_memory(), base, &p->registers);
+    qemu_register_reset(sun4c_parity_reset, p);
 }

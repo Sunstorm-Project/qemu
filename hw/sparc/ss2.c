@@ -75,8 +75,17 @@ static void ss2_reset(void *opaque)
 {
     SPARCCPU *cpu = opaque;
     cpu_reset(CPU(cpu));
-    memset(cpu->env.sun4c, 0, sizeof(*cpu->env.sun4c));
+    Sun4cMMU *m = cpu->env.sun4c;
+
+    memset(&m->context, 0, sizeof(*m) - offsetof(Sun4cMMU, context));
     cpu->env.mmuregs[0] |= MMU_E;
+}
+
+static void sun4c_aux_reset(void *opaque)
+{
+    SS2Aux *aux = opaque;
+
+    ss2_aux_write(aux, 0, 0, 1);
 }
 
 static void ss2_init(MachineState *ms)
@@ -88,6 +97,8 @@ static void ss2_init(MachineState *ms)
     }
     cpu->env.sun4c = g_new0(Sun4cMMU, 1);
     qdev_realize_and_unref(DEVICE(cpu), NULL, &error_fatal);
+    cpu->env.sun4c->ram = memory_region_get_ram_ptr(ms->ram);
+    cpu->env.sun4c->ram_size = ms->ram_size;
     qemu_register_reset(ss2_reset, cpu);
     memory_region_add_subregion(get_system_memory(), 0, ms->ram);
     cpu->env.prom_addr = 0x16000000;
@@ -105,6 +116,7 @@ static void ss2_init(MachineState *ms)
     sysbus_connect_irq(floppy, 0, qemu_allocate_irq(sun4_cpu_set_irq, cpu, 11));
     sysbus_mmio_map(floppy, 0, 0x17200000);
     aux->tc = qdev_get_gpio_in(fdc, 0);
+    qemu_register_reset(sun4c_aux_reset, aux);
     /* The 82072 decodes just A0. Solaris probes offsets 0, 2 and 4. */
     for (int offset = 0; offset < 8; offset += 2) {
         MemoryRegion *legacy;

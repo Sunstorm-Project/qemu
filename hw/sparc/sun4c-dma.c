@@ -2,6 +2,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "cpu.h"
+#include "system/reset.h"
 #include "hw/core/boards.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
@@ -199,6 +200,16 @@ static const MemoryRegionOps sun4c_dma_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static void sun4c_dma_reset(void *opaque)
+{
+    Sun4cDMA *d = opaque;
+
+    d->csr = d->address = d->count = 0;
+    d->esp_irq = false;
+    esp_dma_enable(d->esp, 0, 0);
+    sun4c_dma_update(d);
+}
+
 void sun4c_scsi_init(SPARCCPU *cpu, hwaddr dma_base, hwaddr esp_base, int pil)
 {
     Sun4cDMA *d = g_new0(Sun4cDMA, 1);
@@ -219,4 +230,5 @@ void sun4c_scsi_init(SPARCCPU *cpu, hwaddr dma_base, hwaddr esp_base, int pil)
     memory_region_init_io(&d->regs, NULL, &sun4c_dma_ops, d, "sun4c.dma", 12);
     memory_region_add_subregion(get_system_memory(), dma_base, &d->regs);
     scsi_bus_legacy_handle_cmdline(&d->esp->bus);
+    qemu_register_reset(sun4c_dma_reset, d);
 }

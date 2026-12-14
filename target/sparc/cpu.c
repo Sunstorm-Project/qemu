@@ -753,6 +753,9 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
         flags |= TB_FLAG_FPU_ENABLED;
     }
 #ifndef CONFIG_USER_ONLY
+    if (env->sun4c && env->sun4c->fp_pending) {
+        flags |= TB_FLAG_FP_PENDING;
+    }
     if (env->fsr_qne) {
         flags |= TB_FLAG_FSR_QNE;
     }

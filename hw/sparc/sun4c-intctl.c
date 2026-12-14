@@ -8,6 +8,7 @@
 #include "sun4-common.h"
 #include "sun4c.h"
 #include "qemu/timer.h"
+#include "system/reset.h"
 
 /* 1 MHz sun4c counters. Limit reads acknowledge the corresponding PIL. */
 typedef struct Sun4cCounter {
@@ -117,6 +118,21 @@ static const MemoryRegionOps sun4c_counter_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static void sun4c_counter_reset(void *opaque)
+{
+    Sun4cCounter *c = opaque;
+
+    for (int i = 0; i < 2; i++) {
+        timer_del(c[i].alarm);
+        c[i].limit = 0;
+        c[i].start = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+        c[i].acknowledged = 0;
+        c[i].pending = false;
+        c[i].serial_irq = false;
+    }
+    sun4c_irq_write(c, 0, 0, 1);
+}
+
 qemu_irq sun4c_intctl_init(SPARCCPU *cpu, hwaddr timer_base, hwaddr irq_base)
 {
     MemoryRegion *timer = g_new0(MemoryRegion, 1);
@@ -128,6 +144,7 @@ qemu_irq sun4c_intctl_init(SPARCCPU *cpu, hwaddr timer_base, hwaddr irq_base)
         c[i].mask = i ? 0x81 : 0x21;
         c[i].alarm = timer_new_us(QEMU_CLOCK_VIRTUAL, sun4c_expire, &c[i]);
     }
+    qemu_register_reset(sun4c_counter_reset, c);
     memory_region_init_io(timer, NULL, &sun4c_counter_ops, c,
                           "sun4c.counter", 16);
     memory_region_add_subregion(get_system_memory(), timer_base, timer);
