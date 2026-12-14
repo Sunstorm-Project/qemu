@@ -1255,7 +1255,10 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
         break;
 
     case MODE_PAGE_R_W_ERROR:
-        length = 10;
+        /* Legacy Sun CD-ROM drivers use the six-byte recovery payload. */
+        length = s->qdev.type == TYPE_ROM && s->qdev.scsi_version == 2 &&
+                 (s->quirks & (1 << SCSI_DISK_QUIRK_MODE_SENSE_ROM_USE_DBD))
+                 ? 6 : 10;
         if (page_control == 1) { /* Changeable Values */
             if (s->qdev.type == TYPE_ROM) {
                 /* Automatic Write Reallocation Enabled */

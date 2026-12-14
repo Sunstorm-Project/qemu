@@ -1,5 +1,7 @@
 # local-dev/ — Local Solaris 7 QEMU run scripts (macOS)
 
+For the experimental sun4c SPARCstation 2, see [SS2.md](SS2.md).
+
 This directory holds wrappers used **only** for running this fork of QEMU
 locally on macOS to boot/install/test Solaris 7. It is not consumed by
 the upstream qemu-rewind build itself (the patches in `hw/`, `include/`,

@@ -371,6 +371,13 @@ static const sparc_def_t sparc_defs[] = {
     },
 #else
     {
+        .name = "Cypress-CY7C601",
+        .iu_version = 0x11 << 24,
+        .fpu_version = 2 << FSR_VER_SHIFT,
+        .nwindows = 8,
+        .features = 0, /* SPARC V7, integer multiply via MULScc. */
+    },
+    {
         .name = "Fujitsu-MB86904",
         .iu_version = 0x04 << 24, /* Impl 0, ver 4 */
         .fpu_version = 4 << FSR_VER_SHIFT, /* FPU version 4 (Meiko) */
@@ -722,6 +729,7 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
 {
     CPUSPARCState *env = cpu_env(cs);
     uint32_t flags = cpu_mmu_index(cs, false);
+    uint64_t key = env->npc;
 
 #ifndef CONFIG_USER_ONLY
     if (cpu_supervisor_mode(env)) {
@@ -746,6 +754,23 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
         flags |= TB_FLAG_FPU_ENABLED;
     }
 #ifndef CONFIG_USER_ONLY
+    if (env->sun4c) {
+        uint32_t insn, pa;
+
+        /*
+         * SPARC32 uses only the low half of cs_base for nPC. Key a
+         * divergent instruction by its exact bytes in the upper half.
+         * Ordinary coherent code keeps its normal multi-insn TBs.
+         */
+        if (sun4c_cached_insn(env->sun4c, env->pc, !env->psrs, &insn, &pa) &&
+            insn != ldl_be_p(env->sun4c->ram + pa)) {
+            key |= (uint64_t)insn << 32;
+            flags |= TB_FLAG_VAC_INSN;
+        }
+    }
+    if (env->sun4c && env->sun4c->fp_pending) {
+        flags |= TB_FLAG_FP_PENDING;
+    }
     if (env->fsr_qne) {
         flags |= TB_FLAG_FSR_QNE;
     }
@@ -755,7 +780,7 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
     return (TCGTBCPUState){
         .pc = env->pc,
         .flags = flags,
-        .cs_base = env->npc,
+        .cs_base = key,
     };
 }
 

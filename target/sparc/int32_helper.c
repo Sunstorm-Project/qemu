@@ -177,19 +177,30 @@ void sparc_cpu_do_interrupt(CPUState *cs)
          * illegal FPop while in fp_exception state.  Here we are to
          * re-enter fp_exception_pending state without queuing the insn.
          *
-         * We do not model the fp_exception_pending state, but instead
+         * Except on sun4c, we skip the fp_exception_pending state and
          * skip directly to fp_exception state.  We advance pc/npc to
          * mimic delayed trap delivery as if by the subsequent insn.
          */
-        if (!env->fsr_qne) {
-            MemOpIdx oi = make_memop_idx(MO_BEUL, cpu_mmu_index(cs, true));
+        if (env->sun4c && env->sun4c->fp_pending) {
+            env->sun4c->fp_pending = false;
+        } else {
+            if (!env->fsr_qne) {
+                MemOpIdx oi = make_memop_idx(MO_BEUL, cpu_mmu_index(cs, true));
 
-            env->fsr_qne = FSR_QNE;
-            env->fq.s.addr = env->pc;
-            env->fq.s.insn = cpu_ldl_code_mmu(env, env->pc, oi, 0);
+                env->fsr_qne = FSR_QNE;
+                env->fq.s.addr = env->pc;
+                env->fq.s.insn = cpu_ldl_code_mmu(env, env->pc, oi, 0);
+            }
+            env->pc = env->npc;
+            env->npc = env->npc + 4;
+            /* Cypress delivers IEEE exceptions at the next FP operation. */
+            if (env->sun4c &&
+                (env->fsr_cexc_ftt & FSR_FTT_MASK) == FSR_FTT_IEEE_EXCP) {
+                env->sun4c->fp_pending = true;
+                cs->exception_index = -1;
+                return;
+            }
         }
-        env->pc = env->npc;
-        env->npc = env->npc + 4;
     }
 #endif
     env->psret = 0;

@@ -28,6 +28,13 @@
 #include "exec/target_page.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "system/memory.h"
+#ifndef CONFIG_USER_ONLY
+#include "system/runstate.h"
+#include "exec/icount.h"
+#include "exec/translation-block.h"
+#include "qemu/timer.h"
+#endif
+#include "qemu/main-loop.h"
 #ifdef CONFIG_USER_ONLY
 #include "user/page-protection.h"
 #endif
@@ -581,6 +588,8 @@ static uint64_t leon3_cache_control_ld(CPUSPARCState *env, target_ulong addr,
     return ret;
 }
 
+#include "sun4c-asi.c.inc"
+
 uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
                        int asi, uint32_t memop)
 {
@@ -593,6 +602,15 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
 #endif
 
     do_check_align(env, addr, size - 1, GETPC());
+    if (env->sun4c && asi >= 2 && asi <= 7) {
+        if (asi == ASI_CONTROL && (addr >> 28) == 9) {
+            uint8_t *bytes = env->sun4c->data + (addr & 0xffff);
+
+            ret = ldn_be_p(bytes, size);
+            return sign ? sextract64(ret, 0, size * 8) : ret;
+        }
+        return sun4c_asi(cs, env->sun4c, addr, asi, false, 0);
+    }
     switch (asi) {
     case ASI_M_MXCC: /* SuperSparc MXCC registers, or... */
     /* case ASI_LEON_CACHEREGS:  Leon3 cache control */
@@ -842,6 +860,24 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
     CPUState *cs = env_cpu(env);
 
     do_check_align(env, addr, size - 1, GETPC());
+    if (env->sun4c && ((asi >= ASI_HWFLUSHSEG && asi <= ASI_HWFLUSHCONTEXT) ||
+                       (asi >= ASI_FLUSHSEG && asi <= 0xf))) {
+        sun4c_flush(env->sun4c, addr, asi);
+        return;
+    }
+    if (env->sun4c && asi >= 2 && asi <= 4) {
+        if (asi == ASI_CONTROL && (addr >> 28) == 9) {
+            uint8_t *bytes = env->sun4c->data + (addr & 0xffff);
+
+            stn_be_p(bytes, size, val);
+            return;
+        }
+        sun4c_asi(cs, env->sun4c, addr, asi, true, val);
+        if (asi != ASI_CONTROL || (addr >> 28) == 3 || (addr >> 28) == 4) {
+            tlb_flush(cs);
+        }
+        return;
+    }
     switch (asi) {
     case ASI_M_MXCC: /* SuperSparc MXCC registers, or... */
     /* case ASI_LEON_CACHEREGS:  Leon3 cache control */
@@ -2134,6 +2170,32 @@ void sparc_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
     bool is_exec = access_type == MMU_INST_FETCH;
     bool is_asi = false;
 
+#ifndef TARGET_SPARC64
+    CPUSPARCState *env = cpu_env(cs);
+    if (env->sun4c) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ss2 timeout %c %08x\n",
+                      is_write ? 'W' : 'R', (unsigned)physaddr);
+        if (is_write && (physaddr >> 28) == 1) {
+            env->sun4c->error[2] = 0x120;
+            env->sun4c->error[3] = addr;
+            if (env->sun4c->interrupt_enable & 1) {
+                BQL_LOCK_GUARD();
+                env->pil_in |= 1 << 15;
+                cpu_check_irqs(env);
+            }
+            return;
+        }
+        env->sun4c->error[0] = env->sun4c->parity_fault ? 8 :
+                               (is_write ? 0x8020 : 0x20);
+        /* The VAC line is allocated before memory signals bad parity. */
+        if (env->sun4c->parity_fault && !is_write) {
+            helper_sun4c_vac(env, addr, 0, MO_32 | (access_type << 8));
+        }
+        env->sun4c->parity_fault = false;
+        env->sun4c->error[1] = addr;
+        cpu_raise_exception_ra(env, is_exec ? TT_TFAULT : TT_DFAULT, retaddr);
+    }
+#endif
     sparc_raise_mmu_fault(cs, physaddr, is_write, is_exec,
                           is_asi, size, retaddr);
 }

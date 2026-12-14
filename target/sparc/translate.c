@@ -21,6 +21,9 @@
 #include "qemu/osdep.h"
 
 #include "cpu.h"
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+#include "system/memory.h"
+#endif
 #include "exec/helper-proto.h"
 #include "exec/target_page.h"
 #include "tcg/tcg-op.h"
@@ -181,6 +184,7 @@ typedef struct DisasContext {
 #ifdef TARGET_SPARC64
     bool hypervisor;
 #else
+    bool sun4c;
     bool fsr_qne;
 #endif
 #endif
@@ -1482,6 +1486,10 @@ static bool gen_trap_ifnofpu(DisasContext *dc)
         gen_exception(dc, TT_NFPU_INSN);
         return true;
     }
+    if (dc->base.tb->flags & TB_FLAG_FP_PENDING) {
+        gen_exception(dc, TT_FP_EXCP);
+        return true;
+    }
 #endif
     return false;
 }
@@ -1501,7 +1509,7 @@ static bool gen_trap_iffpexception(DisasContext *dc)
      * return to fp_exception_pending state, set FSR.FTT to sequence_error,
      * and the insn will not be entered into the FQ.
      *
-     * In QEMU, we do not model the fp_exception_pending state and
+     * Except on sun4c, we skip the fp_exception_pending state and
      * instead populate FQ and raise the exception immediately.
      * But we can still honor fp_exception state by noticing when
      * the FQ is not empty.
@@ -1793,6 +1801,64 @@ static void gen_helper_st_asi(TCGv_env e, TCGv a, TCGv_i64 r,
 }
 #endif
 
+static void gen_vac_ld_i32(DisasContext *dc, TCGv_i32 dst, TCGv addr,
+                           int idx, MemOp op)
+{
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+    if (dc->sun4c) {
+        TCGv_i64 data = tcg_temp_new_i64();
+
+        gen_helper_sun4c_load(data, tcg_env, addr,
+                              tcg_constant_i32(make_memop_idx(op, idx)));
+        tcg_gen_extrl_i64_i32(dst, data);
+        return;
+    }
+#endif
+    tcg_gen_qemu_ld_i32(dst, addr, idx, op);
+}
+
+static void gen_vac_ld_i64(DisasContext *dc, TCGv_i64 dst, TCGv addr,
+                           int idx, MemOp op)
+{
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+    if (dc->sun4c) {
+        gen_helper_sun4c_load(dst, tcg_env, addr,
+                              tcg_constant_i32(make_memop_idx(op, idx)));
+        return;
+    }
+#endif
+    tcg_gen_qemu_ld_i64(dst, addr, idx, op);
+}
+
+#ifdef TARGET_SPARC64
+#define gen_vac_ld_tl gen_vac_ld_i64
+#else
+#define gen_vac_ld_tl gen_vac_ld_i32
+#endif
+
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+static void gen_sun4c_vac(DisasContext *dc, TCGv addr, TCGv_i32 lo,
+                          TCGv_i64 wide, MemOp op, int access)
+{
+    if (dc->sun4c) {
+        TCGv_i64 data = tcg_temp_new_i64();
+
+        if (lo) {
+            tcg_gen_extu_i32_i64(data, lo);
+        } else if (wide) {
+            tcg_gen_mov_i64(data, wide);
+        } else {
+            tcg_gen_movi_i64(data, 0);
+        }
+        gen_helper_sun4c_vac(data, tcg_env, addr, data,
+                             tcg_constant_i32((op & (MO_SIZE | MO_SIGN)) |
+                                              (access << 8)));
+    }
+}
+#else
+#define gen_sun4c_vac(...) ((void)0)
+#endif
+
 static void gen_ld_asi(DisasContext *dc, DisasASI *da, TCGv dst, TCGv addr)
 {
     switch (da->type) {
@@ -1802,7 +1868,7 @@ static void gen_ld_asi(DisasContext *dc, DisasASI *da, TCGv dst, TCGv addr)
         gen_exception(dc, TT_ILL_INSN);
         break;
     case GET_ASI_DIRECT:
-        tcg_gen_qemu_ld_tl(dst, addr, da->mem_idx, da->memop | MO_ALIGN);
+        gen_vac_ld_tl(dc, dst, addr, da->mem_idx, da->memop | MO_ALIGN);
         break;
 
     case GET_ASI_CODE:
@@ -1859,6 +1925,7 @@ static void gen_st_asi(DisasContext *dc, DisasASI *da, TCGv src, TCGv addr)
 
     case GET_ASI_DIRECT:
         tcg_gen_qemu_st_tl(src, addr, da->mem_idx, da->memop | MO_ALIGN);
+        gen_sun4c_vac(dc, addr, src, NULL, da->memop, MMU_DATA_STORE);
         break;
 
     case GET_ASI_BCOPY:
@@ -1927,6 +1994,7 @@ static void gen_swap_asi(DisasContext *dc, DisasASI *da,
     case GET_ASI_DIRECT:
         tcg_gen_atomic_xchg_tl(dst, addr, src,
                                da->mem_idx, da->memop | MO_ALIGN);
+        gen_sun4c_vac(dc, addr, src, NULL, da->memop, MMU_DATA_STORE);
         break;
     default:
         /* ??? Should be DAE_invalid_asi.  */
@@ -1960,6 +2028,8 @@ static void gen_ldstub_asi(DisasContext *dc, DisasASI *da, TCGv dst, TCGv addr)
     case GET_ASI_DIRECT:
         tcg_gen_atomic_xchg_tl(dst, addr, tcg_constant_tl(0xff),
                                da->mem_idx, MO_UB);
+        gen_sun4c_vac(dc, addr, tcg_constant_i32(255), NULL, MO_UB,
+                      MMU_DATA_STORE);
         break;
     default:
         /* ??? In theory, this should be raise DAE_invalid_asi.
@@ -2010,20 +2080,20 @@ static void gen_ldf_asi(DisasContext *dc, DisasASI *da, MemOp orig_size,
         switch (size) {
         case MO_32:
             d32 = tcg_temp_new_i32();
-            tcg_gen_qemu_ld_i32(d32, addr, da->mem_idx, memop);
+            gen_vac_ld_i32(dc, d32, addr, da->mem_idx, memop);
             gen_store_fpr_F(dc, rd, d32);
             break;
 
         case MO_64:
             d64 = tcg_temp_new_i64();
-            tcg_gen_qemu_ld_i64(d64, addr, da->mem_idx, memop);
+            gen_vac_ld_i64(dc, d64, addr, da->mem_idx, memop);
             gen_store_fpr_D(dc, rd, d64);
             break;
 
         case MO_128:
             d64 = tcg_temp_new_i64();
             l64 = tcg_temp_new_i64();
-            tcg_gen_qemu_ld_i64(d64, addr, da->mem_idx, memop);
+            gen_vac_ld_i64(dc, d64, addr, da->mem_idx, memop);
             addr_tmp = tcg_temp_new();
             tcg_gen_addi_tl(addr_tmp, addr, 8);
             tcg_gen_qemu_ld_i64(l64, addr_tmp, da->mem_idx, memop);
@@ -2060,7 +2130,7 @@ static void gen_ldf_asi(DisasContext *dc, DisasASI *da, MemOp orig_size,
         /* Valid for lddfa only.  */
         if (orig_size == MO_64) {
             d64 = tcg_temp_new_i64();
-            tcg_gen_qemu_ld_i64(d64, addr, da->mem_idx, memop | MO_ALIGN);
+            gen_vac_ld_i64(dc, d64, addr, da->mem_idx, memop | MO_ALIGN);
             gen_store_fpr_D(dc, rd, d64);
         } else {
             gen_exception(dc, TT_ILL_INSN);
@@ -2132,10 +2202,12 @@ static void gen_stf_asi(DisasContext *dc, DisasASI *da, MemOp orig_size,
         case MO_32:
             d32 = gen_load_fpr_F(dc, rd);
             tcg_gen_qemu_st_i32(d32, addr, da->mem_idx, memop | MO_ALIGN);
+            gen_sun4c_vac(dc, addr, d32, NULL, memop, MMU_DATA_STORE);
             break;
         case MO_64:
             d64 = gen_load_fpr_D(dc, rd);
             tcg_gen_qemu_st_i64(d64, addr, da->mem_idx, memop | MO_ALIGN_4);
+            gen_sun4c_vac(dc, addr, NULL, d64, memop, MMU_DATA_STORE);
             break;
         case MO_128:
             /* Only 4-byte alignment required.  However, it is legal for the
@@ -2180,6 +2252,7 @@ static void gen_stf_asi(DisasContext *dc, DisasASI *da, MemOp orig_size,
         if (orig_size == MO_64) {
             d64 = gen_load_fpr_D(dc, rd);
             tcg_gen_qemu_st_i64(d64, addr, da->mem_idx, memop | MO_ALIGN);
+            gen_sun4c_vac(dc, addr, NULL, d64, memop, MMU_DATA_STORE);
         } else {
             gen_exception(dc, TT_ILL_INSN);
         }
@@ -2230,7 +2303,7 @@ static void gen_ldda_asi(DisasContext *dc, DisasASI *da, TCGv addr, int rd)
         {
             TCGv_i64 tmp = tcg_temp_new_i64();
 
-            tcg_gen_qemu_ld_i64(tmp, addr, da->mem_idx, da->memop | MO_ALIGN);
+            gen_vac_ld_i64(dc, tmp, addr, da->mem_idx, da->memop | MO_ALIGN);
 
             /* Note that LE ldda acts as if each 32-bit register
                result is byte swapped.  Having just performed one
@@ -2335,6 +2408,7 @@ static void gen_stda_asi(DisasContext *dc, DisasASI *da, TCGv addr, int rd)
                 tcg_gen_concat_tl_i64(t64, hi, lo);
             }
             tcg_gen_qemu_st_i64(t64, addr, da->mem_idx, da->memop | MO_ALIGN);
+            gen_sun4c_vac(dc, addr, NULL, t64, da->memop, MMU_DATA_STORE);
         }
         break;
 
@@ -4555,6 +4629,9 @@ static bool do_ld_fpr(DisasContext *dc, arg_r_r_ri_asi *a, MemOp sz)
     if (addr == NULL) {
         return false;
     }
+    if (dc->fpu_enabled && (dc->base.tb->flags & TB_FLAG_FP_PENDING)) {
+        gen_check_align(dc, addr, (1 << sz) - 1);
+    }
     if (gen_trap_if_nofpu_fpexception(dc)) {
         return true;
     }
@@ -4582,6 +4659,9 @@ static bool do_st_fpr(DisasContext *dc, arg_r_r_ri_asi *a, MemOp sz)
 
     if (addr == NULL) {
         return false;
+    }
+    if (dc->fpu_enabled && (dc->base.tb->flags & TB_FLAG_FP_PENDING)) {
+        gen_check_align(dc, addr, (1 << sz) - 1);
     }
     /* Store insns are ok in fp_exception_pending state. */
     if (gen_trap_ifnofpu(dc)) {
@@ -4630,6 +4710,7 @@ static bool trans_STDFQ(DisasContext *dc, arg_STDFQ *a)
     TCGv_i64 fq = tcg_temp_new_i64();
     tcg_gen_ld_i64(fq, tcg_env, offsetof(CPUSPARCState, fq.d));
     tcg_gen_qemu_st_i64(fq, addr, dc->mem_idx, MO_BEUQ | MO_ALIGN_4);
+    gen_sun4c_vac(dc, addr, NULL, fq, MO_BEUQ, MMU_DATA_STORE);
 
     /* Mark the queue empty, transitioning to fp_execute state. */
     tcg_gen_st_i32(tcg_constant_i32(0), tcg_env,
@@ -4655,7 +4736,7 @@ static bool trans_LDFSR(DisasContext *dc, arg_r_r_ri *a)
     }
 
     tmp = tcg_temp_new_i32();
-    tcg_gen_qemu_ld_i32(tmp, addr, dc->mem_idx, MO_BEUL | MO_ALIGN);
+    gen_vac_ld_i32(dc, tmp, addr, dc->mem_idx, MO_BEUL | MO_ALIGN);
 
     tcg_gen_extract_i32(cpu_fcc[0], tmp, FSR_FCC0_SHIFT, 2);
     /* LDFSR does not change FCC[1-3]. */
@@ -4679,7 +4760,7 @@ static bool do_ldxfsr(DisasContext *dc, arg_r_r_ri *a, bool entire)
     }
 
     t64 = tcg_temp_new_i64();
-    tcg_gen_qemu_ld_i64(t64, addr, dc->mem_idx, MO_BEUQ | MO_ALIGN);
+    gen_vac_ld_i64(dc, t64, addr, dc->mem_idx, MO_BEUQ | MO_ALIGN);
 
     lo = tcg_temp_new_i32();
     hi = cpu_fcc[3];
@@ -4719,6 +4800,7 @@ static bool do_stfsr(DisasContext *dc, arg_r_r_ri *a, MemOp mop)
     fsr = tcg_temp_new();
     gen_helper_get_fsr(fsr, tcg_env);
     tcg_gen_qemu_st_tl(fsr, addr, dc->mem_idx, mop | MO_ALIGN);
+    gen_sun4c_vac(dc, addr, fsr, NULL, mop, MMU_DATA_STORE);
     return advance_pc(dc);
 }
 
@@ -5690,6 +5772,9 @@ static void sparc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->npc = (target_ulong)dc->base.tb->cs_base;
     dc->mem_idx = dc->base.tb->flags & TB_FLAG_MMU_MASK;
     dc->def = &cpu_env(cs)->def;
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+    dc->sun4c = cpu_env(cs)->sun4c != NULL;
+#endif
     dc->fpu_enabled = tb_fpu_enabled(dc->base.tb->flags);
     dc->address_mask_32bit = tb_am_enabled(dc->base.tb->flags);
 #ifndef CONFIG_USER_ONLY
@@ -5714,6 +5799,16 @@ static void sparc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 
 static void sparc_tr_tb_start(DisasContextBase *db, CPUState *cs)
 {
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+    if (cpu_env(cs)->sun4c && db->host_addr[0]) {
+        ram_addr_t offset;
+        MemoryRegion *mr = memory_region_from_host(db->host_addr[0], &offset);
+
+        if (mr && memory_region_is_rom(mr)) {
+            gen_helper_sun4c_boot_clock(tcg_env, tcg_constant_ptr(db->tb));
+        }
+    }
+#endif
 }
 
 static void sparc_tr_insn_start(DisasContextBase *dcbase, CPUState *cs)
@@ -5744,6 +5839,19 @@ static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     unsigned int insn;
 
     insn = translator_ldl_end(cpu_env(cs), &dc->base, dc->pc, MO_BE);
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+    if (dc->sun4c) {
+        uint32_t ram_insn = insn;
+
+        if (dc->base.tb->flags & TB_FLAG_VAC_INSN) {
+            insn = dc->base.tb->cs_base >> 32;
+            dc->base.max_insns = 1;
+        }
+        gen_helper_sun4c_fetch(tcg_env, tcg_constant_tl(dc->pc),
+                               tcg_constant_i32(ram_insn),
+                               tcg_constant_i32(insn));
+    }
+#endif
     dc->base.pc_next += 4;
 
     if (!decode(dc, insn)) {
