@@ -78,6 +78,14 @@ def check(qemu, directory, playback):
                 command("clock_step 1")
                 assert read(0) == 0x10 and read(0) == 0
                 assert edges == ["raise", "lower"], edges
+                if not playback:
+                    # The host may wake late. Consume eight pending samples,
+                    # then check that a longer stall cannot starve the CPU.
+                    for periods in (8, 300):
+                        command(f"clock_step {125000 * periods}")
+                        for _ in range(min(periods, 256)):
+                            assert read(0) == 0x10
+                        assert read(0) == 0
                 if playback:
                     cases = ((0, 0, False), (1, 0x2a, False), (1, 0x2a, True))
                     for law, code, muted in cases:

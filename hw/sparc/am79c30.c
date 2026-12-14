@@ -39,13 +39,13 @@ struct Am79c30State {
     MemoryRegion mmio;
     qemu_irq irq;
     QEMUTimer *clock;
-    int64_t deadline;
+    int64_t deadline, drained_at;
     AudioBackend *backend;
     SWVoiceOut *voice;
     uint8_t direct[8], indirect[256], map[46];
     uint8_t status, index;
     int16_t pcm[1024];
-    unsigned head, count;
+    unsigned head, count, due;
 };
 
 static uint8_t *indirect_byte(Am79c30State *s)
@@ -101,8 +101,15 @@ static void amd_drain(void *opaque, int avail)
         s->count -= bytes / 2;
         avail -= bytes;
     }
+    /* SDL consumes queued buffers asynchronously after the guest stops. */
     if (!s->count && !timer_pending(s->clock)) {
-        audio_be_set_active_out(s->backend, s->voice, false);
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        if (!s->drained_at) {
+            s->drained_at = now;
+        } else if (now - s->drained_at >= 100 * SCALE_MS) {
+            audio_be_set_active_out(s->backend, s->voice, false);
+        }
     }
 }
 
@@ -115,7 +122,9 @@ static void amd_transmit(Am79c30State *s, uint8_t value)
         unsigned tail = (s->head + s->count) % ARRAY_SIZE(s->pcm);
         s->pcm[tail] = muted ? 0 : decode_sample(value, alaw(s));
         s->count++;
-        if (!audio_be_is_active_out(s->backend, s->voice)) {
+        s->drained_at = 0;
+        /* Prime 32 ms of audio to absorb host scheduling jitter. */
+        if (s->count >= 256 && !audio_be_is_active_out(s->backend, s->voice)) {
             audio_be_set_active_out(s->backend, s->voice, true);
         }
     }
@@ -126,8 +135,13 @@ static void amd_tick(void *opaque)
     Am79c30State *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    /* Coalesce missed periods without accumulating an interrupt backlog. */
-    s->deadline += ((now - s->deadline) / PERIOD_NS + 1) * PERIOD_NS;
+    /* Host timers can wake at millisecond granularity. Keep at most 32 ms
+     * of pending sample requests, then service them on guest acknowledgments.
+     * A stalled guest must not accumulate an unlimited interrupt backlog. */
+    int64_t elapsed = (now - s->deadline) / PERIOD_NS + 1;
+
+    s->due = MIN(256, s->due + elapsed);
+    s->deadline += elapsed * PERIOD_NS;
     timer_mod(s->clock, s->deadline);
     s->status = IR_BBUFF;
     qemu_irq_raise(s->irq);
@@ -149,6 +163,11 @@ static void amd_update_clock(Am79c30State *s)
         }
     } else {
         timer_del(s->clock);
+        /* Play short clips even when the buffer never reached 32 ms. */
+        if (s->voice && s->count && !audio_be_is_active_out(s->backend, s->voice)) {
+            audio_be_set_active_out(s->backend, s->voice, true);
+        }
+        s->due = 0;
         s->status = 0;
         qemu_irq_lower(s->irq);
     }
@@ -163,6 +182,10 @@ static uint64_t amd_read(void *opaque, hwaddr addr, unsigned size)
     case 0:
         s->status = 0;
         qemu_irq_lower(s->irq);
+        if (s->due && --s->due) {
+            s->status = IR_BBUFF;
+            qemu_irq_raise(s->irq);
+        }
         return status;
     case 1:
         return *indirect_byte(s);

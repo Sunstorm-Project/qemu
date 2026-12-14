@@ -8,9 +8,8 @@ set -eu
 for f in "$SS2_ROM" "$SS2_DISK" "$SS2_ISO" "$QEMU_NVRAM_FILE"; do
     test -r "$f" || { echo "Cannot read $f" >&2; exit 1; }
 done
-if [[ -n "${SS2_AUDIO:-}" ]]; then
-    set -- -audiodev "$SS2_AUDIO,id=ss2sound" -global am79c30.audiodev=ss2sound "$@"
-fi
+# Match the SS-4 launcher. Set SS2_AUDIO=none for headless sessions.
+set -- -audio "driver=${SS2_AUDIO:-sdl}" "$@"
 exec "${QEMU_SPARC:-qemu-system-sparc}" -M SS-2 -m 64M -nodefaults \
     -bios "$SS2_ROM" -rtc clock=vm -no-reboot \
     -display "${SS2_DISPLAY:-none}" -serial "${SS2_SERIAL:-stdio}" \

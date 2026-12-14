@@ -1,7 +1,7 @@
 # SPARCstation 2 lab
 
 This experimental SS-2 board targets Solaris 2.5.1 on sun4c. It is separate
-from the Solaris 7 sun4m profile. Build with configure --target-list=sparc-softmmu
+from the Solaris 7 sun4m profile. Build with configure --target-list=sparc-softmmu --enable-sdl
 and ninja qemu-system-sparc. Run the following from the source root with
 absolute paths to your private media. Use a new disk and unique MAC per VM.
 
@@ -78,7 +78,8 @@ or persistent guest network configuration was needed for this check.
 
 ## Audio
 
-Use `SS2_AUDIO=coreaudio bash local-dev/ss2.sh` for Mac playback.
+The launcher defaults to `-audio driver=sdl`, matching the SS-4 launcher.
+Use `SS2_AUDIO=none` on headless hosts without an accessible audio device.
 For file capture use `SS2_AUDIO=wav,path=ss2.wav,out.frequency=8000,out.channels=2`.
 The chip supplies 8 kHz mono. Stereo host output avoids double gain when
 the QEMU mixer sums left and right into a single output channel.
@@ -104,5 +105,19 @@ After a clean guest halt and monitor quit, run
 8192 sample pairs and writes a separate WAV with finalized RIFF lengths.
 The first test with the register-only device blocked on close. Solaris
 completed the same write with the codec enabled. File playback passed.
-CoreAudio needs an accessible host output device, which was unavailable
-in the test session. Real-time speaker performance remains unverified.
+The test session exposed no host output devices to SDL. Real-time speaker performance remains unverified.
+
+To exercise the same SDL backend without speakers, use
+`SDL_AUDIODRIVER=disk SDL_DISKAUDIOFILE="$PWD/out.raw" bash local-dev/ss2.sh`.
+The SDL disk driver records continuous silence while idle, so stop the
+guest after the test. Its default host format here is 44100 Hz signed
+16-bit stereo. Unlike the 8 kHz WAV check, this output is resampled.
+The codec buffers 32 ms before starting playback, flushes shorter clips
+on guest stop, and limits delayed interrupt requests to 256 samples.
+
+## Desktop status
+
+The tested installation includes OpenWindows, Xsun and SUNWdtcor.
+It has no /usr/dt/bin/dtlogin or dtlogin startup script. Booting the
+serial profile reaches a console login. GX graphics still require the
+optional FCode and separate desktop validation.
