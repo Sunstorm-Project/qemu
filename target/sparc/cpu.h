@@ -399,6 +399,8 @@ typedef union {
    };
 } SparcV9MMU;
 #endif
+#include "sun4c-mmu.h"
+
 struct CPUArchState {
     target_ulong gregs[8]; /* general registers */
     target_ulong *regwptr; /* pointer to current register window */
@@ -505,6 +507,7 @@ struct CPUArchState {
     uint32_t mmubpctrv, mmubpctrc, mmubpctrs;
     uint64_t mmubpaction;
     uint64_t mmubpregs[4];
+    Sun4cMMU *sun4c;
     uint64_t prom_addr;
     /* TLB/cache diagnostic storage (SuperSPARC POST needs write-readback).
      * TLB has 64 entries × 16 fields per entry = 1024 slots.

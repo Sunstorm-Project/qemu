@@ -69,6 +69,8 @@ static const int perm_table[2][8] = {
     }
 };
 
+#include "sun4c-mmu.c.inc"
+
 static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
                                 int *access_index, target_ulong address,
                                 int rw, int mmu_idx)
@@ -83,6 +85,10 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     MemTxResult result;
 
     is_user = mmu_idx == MMU_USER_IDX;
+
+    if (env->sun4c) {
+        return sun4c_translate(env, full, access_index, address, rw, is_user);
+    }
 
     if (mmu_idx == MMU_PHYS_IDX) {
         full->lg_page_size = TARGET_PAGE_BITS;
@@ -359,6 +365,7 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
      */
     assert(!probe);
 
+    target_ulong fault_va = address;
     address &= TARGET_PAGE_MASK;
     error_code = get_physical_address(env, &full, &access_index,
                                       address, access_type, mmu_idx);
@@ -372,6 +379,11 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         return true;
     }
 
+    if (env->sun4c) {
+        env->sun4c->error[0] = (access_type == MMU_DATA_STORE ? 0x8000 : 0) |
+                               (error_code == 4 ? 0x80 : 0x40);
+        env->sun4c->error[1] = fault_va;
+    }
     if (env->mmuregs[3]) { /* Fault status register */
         env->mmuregs[3] = 1; /* overflow (not read before another fault) */
     }

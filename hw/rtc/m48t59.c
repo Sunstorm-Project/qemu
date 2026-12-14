@@ -201,6 +201,34 @@ void m48t59_write(M48t59State *NVRAM, uint32_t addr, uint32_t val)
         goto do_write;
     }
 
+    /* M48T02 read/write latch. Commit the calendar as one update. */
+    if (NVRAM->model == 2 && addr == 0x7f8) {
+        uint8_t *r = NVRAM->buffer + 0x7f8;
+        if (!(r[0] & 0xc0) && (val & 0xc0)) {
+            for (int i = 1; i < 8; i++) {
+                r[i] = m48t59_read(NVRAM, addr + i);
+            }
+        }
+        if ((r[0] & 0x80) && !(val & 0x80)) {
+            get_time(NVRAM, &tm);
+            tm.tm_sec = from_bcd(r[1] & 0x7f);
+            tm.tm_min = from_bcd(r[2] & 0x7f);
+            tm.tm_hour = from_bcd(r[3] & 0x3f);
+            tm.tm_mday = from_bcd(r[5] & 0x3f);
+            tm.tm_mon = from_bcd(r[6] & 0x1f) - 1;
+            tm.tm_year = from_bcd(r[7]) + NVRAM->base_year - 1900;
+            set_time(NVRAM, &tm);
+        }
+        r[0] = val;
+        if (!(val & 0xc0)) {
+            r[4] &= 0x40;
+        }
+        return;
+    }
+    if (NVRAM->model == 2 && addr > 0x7f8 && (NVRAM->buffer[0x7f8] & 0x80)) {
+        goto do_write;
+    }
+
     /* TOD access */
     switch (addr) {
     case 0x1FF0:
@@ -357,7 +385,7 @@ uint32_t m48t59_read(M48t59State *NVRAM, uint32_t addr)
     uint32_t retval = 0xFF;
 
     /* check for NVRAM access */
-    if ((NVRAM->model == 2 && addr < 0x078f) ||
+    if ((NVRAM->model == 2 && (addr < 0x7f8 || (NVRAM->buffer[0x7f8] & 0xc0))) ||
         (NVRAM->model == 8 && addr < 0x1ff8) ||
         (NVRAM->model == 59 && addr < 0x1ff0)) {
         goto do_read;

@@ -1,0 +1,133 @@
+"""Run SS-2 firmware-independent GX and ESP checks against a built QEMU."""
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import time
+
+
+def check(qemu, rom, cd):
+    args = [qemu, "-M", "SS-2", "-bios", str(rom), "-nodefaults",
+            "-display", "none", "-qtest", "stdio", "-qtest-log", "/dev/null",
+            "-drive", f"if=none,id=cd,readonly=on,file={cd},format=raw",
+            "-device", "scsi-cd,drive=cd,scsi-id=6,logical_block_size=512,"
+            "physical_block_size=512,scsi_version=2,quirk_mode_sense_rom_use_dbd=on"]
+    p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         text=True)
+
+    def command(line):
+        print(line, file=p.stdin, flush=True)
+        result = p.stdout.readline().split()
+        assert result and result[0] == "OK", (line, result)
+        return int(result[1], 0) if len(result) > 1 else None
+
+    def write(reg, val):
+        command(f"writeb {0x18800000 + 4 * reg:#x} {val}")
+
+    def read(reg):
+        return command(f"readb {0x18800000 + 4 * reg:#x}")
+
+    try:
+        deadline = time.monotonic() + 5
+        while command("readl 0x4000") != 1:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("SS-2 test firmware did not initialize DVMA")
+            time.sleep(0.01)
+        write(3, 2)
+        write(3, 0)
+        write(8, 7)
+        # Clear initial unit attention with TEST UNIT READY.
+        for _ in range(2):
+            write(4, 6)
+            for _ in range(6):
+                write(2, 0)
+            write(3, 0x41)
+            read(5)
+            write(3, 0x11)
+            read(5)
+            status = read(2)
+            read(2)
+            write(3, 0x12)
+            read(5)
+        assert status == 0
+        write(4, 6)
+        for byte in (0x28, 0, 0, 0, 0, 64, 0, 0, 1, 0):
+            write(2, byte)
+        write(3, 0x41)
+        read(5)
+        command("writel 0x18400004 0xff0")
+        command("writel 0x18400008 512")
+        command("writel 0x18400000 0x2320")
+        write(0, 0)
+        write(1, 2)
+        write(3, 0x90)
+        deadline = time.monotonic() + 5
+        while command("readl 0x18400004") != 0x11f0:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("ESP transfer incomplete")
+            time.sleep(0.01)
+        data = bytes(command(f"readb {a:#x}") for a in
+                     [*range(0x1ff0, 0x2000), *range(0x3000, 0x31f0)])
+        assert data == bytes(range(256)) * 2
+        assert command("readl 0x18400008") == 0
+        print("PASS: 512-byte SCSI read across noncontiguous DVMA pages")
+        if os.getenv("QEMU_SS2_GX_FCODE"):
+            check_gx(command)
+    finally:
+        p.terminate()
+        p.wait(timeout=5)
+
+
+def check_gx(command):
+
+    def read(offset):
+        return command(f'readl {0x1a000000 + offset:#x}')
+
+    def write(offset, value):
+        command(f'writel {0x1a000000 + offset:#x} {value:#x}')
+
+    fcode = Path(os.environ["QEMU_SS2_GX_FCODE"]).read_bytes()
+    assert read(0) == int.from_bytes(fcode[:4], "big")
+    assert read(0x300000) == 0x60800800
+    write(0x200000, 0x42000000)
+    for color in (10, 30, 0x64):
+        write(0x200004, color << 24)
+    write(0x200000, 0x42000000)
+    assert [read(0x200004) >> 24 for _ in range(3)] == [10, 30, 0x64]
+
+    def wr(reg, v):
+        write(0x700000 + reg, v)
+    wr(0x100, 66)
+    for xy in [(0, 0), (4, 2)]:
+        wr(0x904, xy[1])
+        wr(0x900, xy[0])
+    assert read(0x800000) == read(0x800480) == 0x42424242
+    assert read(0x800004) == 0
+    for i, (x, y) in enumerate([(0, 0), (3, 0), (4, 2), (7, 2)]):
+        wr(0x80 + 16 * i, x)
+        wr(0x84 + 16 * i, y)
+    assert read(0x700018) == 0
+    assert read(0x800904) == 0x42424242
+    wr(0x80, 0)
+    wr(0x84, 0)
+    wr(0x90, 3)
+    wr(0x104, 17)
+    wr(28, 0xa0000000)
+    assert read(0x800000) == 0x42114211
+    print('PASS: FCode, GX revision, palette, rectangle, blit, font')
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        rom = Path(directory) / "test.rom"
+        cd = Path(directory) / "test.iso"
+        cd.write_bytes(bytes(32768) + bytes(range(256)) * 8)
+        # Map VA 0, 0x1000 and 0x4000 to RAM frames 1, 3 and 4 with
+        # ASI 4. Signal readiness by writing 1 to frame 4, then spin.
+        code = (0x03300000, 0x82106001, 0xc2a00080, 0x05000004,
+                0x82106002, 0xc2a08080, 0x05000010, 0x03300000,
+                0x82106004, 0xc2a08080, 0x82102001, 0xc2208000,
+                0x10800000, 0x01000000)
+        rom.write_bytes(struct.pack(f">{len(code)}I", *code))
+        check(os.getenv("QEMU_SPARC", "qemu-system-sparc"), rom, cd)

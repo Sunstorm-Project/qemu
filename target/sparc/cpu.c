@@ -371,6 +371,13 @@ static const sparc_def_t sparc_defs[] = {
     },
 #else
     {
+        .name = "Cypress-CY7C601",
+        .iu_version = 0x11 << 24,
+        .fpu_version = 2 << FSR_VER_SHIFT,
+        .nwindows = 8,
+        .features = 0, /* SPARC V7, integer multiply via MULScc. */
+    },
+    {
         .name = "Fujitsu-MB86904",
         .iu_version = 0x04 << 24, /* Impl 0, ver 4 */
         .fpu_version = 4 << FSR_VER_SHIFT, /* FPU version 4 (Meiko) */

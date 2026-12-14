@@ -41,6 +41,7 @@
 #include "net/net.h"
 #include "hw/core/boards.h"
 #include "hw/scsi/esp.h"
+#include "sun4-common.h"
 #include "hw/nvram/sun_nvram.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/nvram/chrp_nvram.h"
@@ -283,7 +284,7 @@ static void cpu_kick_irq(SPARCCPU *cpu)
     qemu_cpu_kick(cs);
 }
 
-static void cpu_set_irq(void *opaque, int irq, int level)
+void sun4_cpu_set_irq(void *opaque, int irq, int level)
 {
     SPARCCPU *cpu = opaque;
     CPUSPARCState *env = &cpu->env;
@@ -800,7 +801,7 @@ static uint64_t translate_prom_address(void *opaque, uint64_t addr)
     return addr + *base_addr - PROM_VADDR;
 }
 
-static void prom_init(hwaddr addr, const char *bios_name)
+void sun4_prom_init(hwaddr addr, const char *bios_name)
 {
     DeviceState *dev;
     SysBusDevice *s;
@@ -923,7 +924,7 @@ static void cpu_devinit(const char *cpu_type, unsigned int id,
                              &error_abort);
     qdev_realize_and_unref(DEVICE(cpu), NULL, &error_fatal);
     cpu_sparc_set_id(env, id);
-    *cpu_irqs = qemu_allocate_irqs(cpu_set_irq, cpu, MAX_PILS);
+    *cpu_irqs = qemu_allocate_irqs(sun4_cpu_set_irq, cpu, MAX_PILS);
     env->prom_addr = prom_addr;
 }
 
@@ -977,7 +978,7 @@ static void sun4m_hw_init(MachineState *machine)
                         hwdef->max_mem - machine->ram_size);
     }
 
-    prom_init(hwdef->slavio_base, machine->firmware);
+    sun4_prom_init(hwdef->slavio_base, machine->firmware);
 
     slavio_intctl = slavio_intctl_init(hwdef->intctl_base,
                                        hwdef->intctl_base + 0x10000ULL,
