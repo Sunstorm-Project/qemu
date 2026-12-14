@@ -34,6 +34,12 @@ def check(qemu, rom, cd):
             if time.monotonic() >= deadline:
                 raise TimeoutError("SS-2 test firmware did not initialize DVMA")
             time.sleep(0.01)
+        # Solaris touches the AMD command port during /devices setup.
+        command("writeb 0x17201000 0x21")
+        command("writeb 0x17201001 0x42")
+        assert command("readb 0x17201000") == 0
+        assert command("readb 0x17201001") == 0x42
+        print("PASS: Am79C30 idle status and register probe")
         write(3, 2)
         write(3, 0)
         write(8, 7)

@@ -55,5 +55,6 @@ rendered the OpenBoot banner. Xsun and full acceleration remain unverified.
 Known limitations include a level 14 POST interrupt failure or cache tag
 failure depending on timing, incomplete virtual cache behavior, unreliable
 warm reset and incorrect initial clock. Set the date during installation.
-The AMD Am79C30 audio device remains unimplemented. No Sunstorm packages
+The AMD Am79C30 supports register probing only. There is no sample clock,
+audio transfer or interrupt generation. No Sunstorm packages
 have been qualified for this platform.

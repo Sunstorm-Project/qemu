@@ -7,6 +7,7 @@
 #include "hw/core/irq.h"
 #include "sun4-common.h"
 #include "sun4c.h"
+#include "am79c30-probe.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "hw/block/fdc.h"
@@ -95,6 +96,7 @@ static void ss2_init(MachineState *ms)
     }
     memory_region_init_io(&aux->region, NULL, &ss2_aux_ops, aux, "ss2.aux", 1);
     memory_region_add_subregion(get_system_memory(), 0x17400003, &aux->region);
+    amd7930_probe_init(0x17201000);
     sun4c_lance_init(cpu, 0x18c00000, 5);
     sun4c_scsi_init(cpu, 0x18400000, 0x18800000, 3);
     sbus_gx_init(0x1a000000, qemu_allocate_irq(sun4_cpu_set_irq, cpu, 9));
