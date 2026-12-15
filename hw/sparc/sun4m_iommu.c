@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/cpu.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/sparc/sun4m_iommu.h"
@@ -137,6 +138,7 @@ static uint64_t iommu_mem_read(void *opaque, hwaddr addr,
     IOMMUState *s = opaque;
     hwaddr saddr;
     uint32_t ret;
+    static int iommu_read_trace_count;
 
     saddr = addr >> 2;
     switch (saddr) {
@@ -149,7 +151,19 @@ static uint64_t iommu_mem_read(void *opaque, hwaddr addr,
         qemu_irq_lower(s->irq);
         break;
     }
+    /* OpenBoot reads the MBus ID before selecting its primary CPU.
+     * Debugger and DMA reads retain the boot module's ID. */
+    if (saddr == IOMMU_ARBEN && s->per_cpu_mid && current_cpu) {
+        ret |= current_cpu->cpu_index & 3;
+    }
     trace_sun4m_iommu_mem_readl(saddr, ret);
+
+    if (iommu_read_trace_count < 500) {
+        fprintf(stderr, "IOMMU-RD reg=%04llx ret=%08x\n",
+                (unsigned long long)(addr), ret);
+        iommu_read_trace_count++;
+    }
+
     return ret;
 }
 
@@ -158,9 +172,34 @@ static void iommu_mem_write(void *opaque, hwaddr addr,
 {
     IOMMUState *s = opaque;
     hwaddr saddr;
+    static int iommu_trace_count;
 
     saddr = addr >> 2;
     trace_sun4m_iommu_mem_writel(saddr, val);
+
+    if (iommu_trace_count < 500) {
+        const char *register_name;
+        switch (saddr) {
+        case IOMMU_CTRL:    register_name = "CTRL"; break;
+        case IOMMU_BASE:    register_name = "BASE"; break;
+        case IOMMU_AER:     register_name = "AER"; break;
+        case IOMMU_ARBEN:   register_name = "ARBEN"; break;
+        case IOMMU_SBCFG0:  register_name = "SBCFG0"; break;
+        case IOMMU_SBCFG1:  register_name = "SBCFG1"; break;
+        case IOMMU_SBCFG2:  register_name = "SBCFG2"; break;
+        case IOMMU_SBCFG3:  register_name = "SBCFG3"; break;
+        case IOMMU_AFSR:    register_name = "AFSR"; break;
+        case IOMMU_AFAR:    register_name = "AFAR"; break;
+        case IOMMU_TLBFLUSH: register_name = "TLBFLUSH"; break;
+        case IOMMU_PGFLUSH: register_name = "PGFLUSH"; break;
+        case IOMMU_MASK_ID: register_name = "MASK_ID"; break;
+        default:            register_name = "???"; break;
+        }
+        fprintf(stderr, "IOMMU-WR %s val=%08llx\n",
+                register_name, (unsigned long long)val);
+        iommu_trace_count++;
+    }
+
     switch (saddr) {
     case IOMMU_CTRL:
         switch (val & IOMMU_CTRL_RNGE) {
@@ -351,13 +390,14 @@ static void iommu_reset(DeviceState *d)
     s->regs[IOMMU_MASK_ID] = IOMMU_TS_MASK;
 }
 
-static void iommu_init(Object *obj)
+static void iommu_realize(DeviceState *ds, Error **errp)
 {
-    IOMMUState *s = SUN4M_IOMMU(obj);
-    SysBusDevice *dev = SYS_BUS_DEVICE(obj);
+    IOMMUState *s = SUN4M_IOMMU(ds);
+    SysBusDevice *dev = SYS_BUS_DEVICE(ds);
+    Object *obj = OBJECT(ds);
 
     memory_region_init_iommu(&s->iommu, sizeof(s->iommu),
-                             TYPE_SUN4M_IOMMU_MEMORY_REGION, OBJECT(dev),
+                             TYPE_SUN4M_IOMMU_MEMORY_REGION, obj,
                              "iommu-sun4m", UINT64_MAX);
     address_space_init(&s->iommu_as, MEMORY_REGION(&s->iommu), "iommu-as");
 
@@ -370,6 +410,7 @@ static void iommu_init(Object *obj)
 
 static const Property iommu_properties[] = {
     DEFINE_PROP_UINT32("version", IOMMUState, version, 0),
+    DEFINE_PROP_BOOL("per-cpu-mid", IOMMUState, per_cpu_mid, false),
 };
 
 static void iommu_class_init(ObjectClass *klass, const void *data)
@@ -377,6 +418,7 @@ static void iommu_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, iommu_reset);
+    dc->realize = iommu_realize;
     dc->vmsd = &vmstate_iommu;
     device_class_set_props(dc, iommu_properties);
 }
@@ -385,7 +427,6 @@ static const TypeInfo iommu_info = {
     .name          = TYPE_SUN4M_IOMMU,
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(IOMMUState),
-    .instance_init = iommu_init,
     .class_init    = iommu_class_init,
 };
 

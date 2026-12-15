@@ -78,7 +78,7 @@ void ledma_memory_read(void *opaque, hwaddr addr,
     IOMMUState *is = (IOMMUState *)s->iommu;
     int i;
 
-    addr |= s->dmaregs[3];
+    addr |= 0xff000000; /* LEDMA_DVMA_FIX */
     trace_ledma_memory_read(addr, len);
     if (do_bswap) {
         dma_memory_read(&is->iommu_as, addr, buf, len, MEMTXATTRS_UNSPECIFIED);
@@ -100,7 +100,7 @@ void ledma_memory_write(void *opaque, hwaddr addr,
     int l, i;
     uint16_t tmp_buf[32];
 
-    addr |= s->dmaregs[3];
+    addr |= 0xff000000; /* LEDMA_DVMA_FIX */
     trace_ledma_memory_write(addr, len);
     if (do_bswap) {
         dma_memory_write(&is->iommu_as, addr, buf, len,
@@ -171,9 +171,17 @@ static uint64_t dma_mem_read(void *opaque, hwaddr addr,
 {
     DMADeviceState *s = opaque;
     uint32_t saddr;
+    static int dma_read_trace_count;
 
     saddr = (addr & DMA_MASK) >> 2;
     trace_sparc32_dma_mem_readl(addr, s->dmaregs[saddr]);
+
+    if (dma_read_trace_count < 200) {
+        fprintf(stderr, "DMA-RD addr=%04llx reg=%u ret=%08x\n",
+                (unsigned long long)addr, saddr, s->dmaregs[saddr]);
+        dma_read_trace_count++;
+    }
+
     return s->dmaregs[saddr];
 }
 

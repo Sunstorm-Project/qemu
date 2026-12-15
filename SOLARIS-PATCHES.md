@@ -1,17 +1,39 @@
 # Solaris 7 SPARC Patches for QEMU
 
-This fork of QEMU includes 9 patches that enable Solaris 7 to run on emulated
-SPARCstation hardware using real Sun OBP firmware (ss4.bin). These patches are
-required — stock QEMU cannot boot or install Solaris 7 on SS-4.
+The sections below describe the original SS-4 changes carried forward
+in this fork. The SS-2 and SS-20 have separate board and firmware setup.
+See [SS-2](local-dev/SS2.md) and [SS-20](local-dev/README.md#sparcstation-20-mp).
 
 ## Patched Files
 
 | File | Patches Applied |
-|------|-----------------|
+|------|------------------|
 | `include/scsi/constants.h` | `MODE_PAGE_FORMAT_DEVICE` constant (0x03) |
 | `hw/scsi/scsi-disk.c` | MODE SENSE page 3 handler, rotation rate in pages 4 & 5 |
 | `hw/sparc/sun4m.c` | TCX VRAM 2MB, AFX base address, NMI support, NVRAM persistence |
 | `hw/misc/slavio_misc.c` | diag-switch OFF by default |
+| `hw/char/escc.c` | BREAK interrupt storm fix, NUL byte on BREAK |
+| `hw/net/pcnet.c` | Lance packet data byte-swap fix (TX + RX) |
+| `hw/dma/sparc32_dma.c` | LEDMA DVMA base address fix (read + write) |
+
+## Volatile SS-4 OpenBoot configuration
+
+For the original SPARCstation 4 OpenBoot 2.20 ROM, pass these options
+alongside the usual disk, network and display arguments:
+
+```sh
+qemu-system-sparc -machine SS-4,openboot-nvram=on -bios /path/to/ss4.bin \
+  -g 1024x768x8 -display none -serial stdio -monitor none \
+  -prom-env 'boot-device=disk3' -prom-env 'auto-boot?=true'
+```
+
+This mode initializes the guest's EEPROM at process startup without a
+host-side NVRAM file. It accepts `boot-device`, `diag-device`,
+`input-device`, `output-device`, `auto-boot?` and `diag-switch?`.
+Defaults select `disk`, the serial console and normal autoboot. Use
+`-prom-env 'auto-boot?=false'` to enter the firmware prompt for installation.
+Set `QEMU_NVRAM_FILE` only for the legacy persistent mode. The option
+checks the exact ROM revision and leaves the default machine path intact.
 
 ## Patch Details
 
@@ -88,49 +110,74 @@ variables (`boot-device`, `auto-boot?`, etc.) across QEMU restarts.
 The IDPROM region (`0x1FD8–0x1FEF`) is always written by QEMU and is not
 saved/loaded.
 
-## Applying Patches
+### 10. ESCC BREAK Fix
 
-The patches are applied via `sed` by the script in
-[sparc-build-host/patches/apply-qemu-patches.sh](../sparc-build-host/patches/apply-qemu-patches.sh):
+Fixes an infinite interrupt storm triggered by sending a serial BREAK to the
+ESCC (Z8530) UART. Two issues in stock QEMU:
 
-```sh
-./apply-qemu-patches.sh /path/to/qemu-source
-```
+1. **Missing Reset Ext/Status command (WR0 = 0x10):** The Z8530's "Reset
+   Ext/Status Interrupts" command was not implemented. When the Solaris kernel
+   handles a BREAK interrupt, it writes 0x10 to WR0 to clear the latched
+   status. Without this, `STATUS_BRK` is never cleared and the interrupt fires
+   endlessly, hanging the system.
 
-**macOS:** The script uses GNU `sed -i` syntax. Install GNU sed first:
-```sh
-brew install gnu-sed
-PATH="/opt/homebrew/opt/gnu-sed/libexec/gnubin:$PATH" bash apply-qemu-patches.sh /path/to/qemu
-```
+2. **Missing NUL byte on BREAK:** A real Z8530 delivers a NUL (0x00) byte into
+   the receive buffer when BREAK is detected. The Solaris `zs` driver expects
+   this — it reads the data register as part of BREAK handling. Without it,
+   the driver's state machine gets confused.
+
+With this patch, serial BREAK cleanly drops to the OBP `ok` prompt (Stop-A
+equivalent) and the system can resume with `go`.
+
+### 11. Lance Packet Data Byte-Swap Fix
+
+**Critical for networking.** The SPARC LEDMA applies `bswap16` to all DMA data
+when `do_bswap=0` (which is `CSR_BSWP(s)` for the Am7990 lance chip). This is
+correct for descriptor structures and init blocks — `pcnet.c`'s
+`le32/16_to_cpu` macros compensate for the swap. But for **packet data**, the
+bswap16 garbles Ethernet frames:
+
+- TX: guest sends ethertype `0x0806` (ARP) → SLIRP receives `0x0608`
+- RX: SLIRP sends ethertype `0x0800` (IP) → guest receives `0x0008`
+
+SLIRP can't parse the garbled frames, so ARP never resolves and no traffic
+flows.
+
+**Fix:** In `pcnet.c`, pass `do_bswap=1` (skip swap) for the two DMA calls
+that handle packet data: the `phys_mem_read` in `pcnet_transmit` and the
+`phys_mem_write` in the `PCNET_RECV_STORE` macro. Descriptor DMA retains
+`CSR_BSWP(s)=0`. This is safe for `pcnet-pci` which doesn't use LEDMA.
+
+### 12. LEDMA DVMA Base Address Fix
+
+**Critical for networking.** On Sun4m, the LEDMA's `dmaregs[3]` register
+provides the high address bits (`0xFF000000`) that extend the Am7990's 24-bit
+DMA addresses into the IOMMU's mapped range (`0xFF000000–0xFFFFFFFF`). OpenBIOS
+sets this correctly, but the **Solaris `le` driver clears it to 0** during
+device initialization or reset.
+
+With `dmaregs[3]=0`, lance DMA addresses like `0x00E916` go directly to the
+IOMMU without the required high-byte extension. The IOMMU translates these
+through the wrong page table entries, causing `pcnet_transmit` to read garbage
+data (typically OpenBIOS residue or unrelated guest memory) instead of the
+actual packet buffers.
+
+**Diagnosis:** QEMU monitor `xp` commands confirmed:
+- Physical address `0x009CE916` (correct IOPTE mapping via `0xFF00E916`)
+  contains a valid ARP broadcast frame
+- Physical address `0x03221916` (wrong IOPTE mapping via `0x0000E916`)
+  contains zeros or unrelated data
+- `dmaregs[3]` at MMIO address `0x7840001C` reads as `0x00000000`
+
+**Fix:** Replace `addr |= s->dmaregs[3]` with `addr |= 0xff000000` in both
+`ledma_memory_read` and `ledma_memory_write` in `sparc32_dma.c`. This ensures
+the DVMA base is always correct regardless of guest register state.
+
+**Result:** With both patches 11 and 12 applied, SLIRP networking works
+end-to-end: ARP resolves, gateway ping succeeds, DNS resolution works via the
+system resolver, and external connectivity is functional.
 
 ## Building
 
-After applying patches, build QEMU with SPARC target support:
-
-```sh
-mkdir build && cd build
-../configure --target-list=sparc-softmmu
-make -j$(nproc)
-```
-
-## Usage
-
-```sh
-qemu-system-sparc \
-  -M SS-4 \
-  -m 160 \
-  -bios ss4.bin \
-  -drive file=disk.qcow2,format=qcow2,if=none,id=hd0 \
-  -device scsi-hd,drive=hd0,bus=scsi.0,scsi-id=3,cyls=4000,heads=32,secs=63,rotation_rate=7200 \
-  -drive file=sol7install.iso,format=raw,if=none,id=cd0 \
-  -device scsi-cd,drive=cd0,bus=scsi.0,scsi-id=6 \
-  -serial tcp::5555,server,nowait,telnet \
-  -monitor tcp::5556,server,nowait \
-  -net none \
-  -nographic
-```
-
-## Related Projects
-
-- **[sparc-build-host](../sparc-build-host/)** — Automated Solaris 7 installation using Docker + this patched QEMU
-- **[solaris-sparc-mcp-server](../solaris-sparc-mcp-server/)** — MCP server providing AI-accessible Solaris SPARC knowledge
+Build directly from this checkout. The changes are already integrated.
+See the [build instructions](README.rst) and the [SS-4 launch scripts](local-dev/README.md).

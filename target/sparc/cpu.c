@@ -23,6 +23,7 @@
 #include "qemu/module.h"
 #include "qemu/qemu-print.h"
 #include "accel/tcg/cpu-mmu-index.h"
+#include "accel/tcg/cpu-ops.h"
 #include "exec/translation-block.h"
 #include "hw/core/qdev-properties.h"
 #include "qapi/visitor.h"
@@ -174,10 +175,10 @@ static void sparc_cpu_parse_features(const char *typename, char *features,
              * TODO: remove minus-override-plus semantics after
              *       warning for a few releases
              */
-            if (!strcasecmp(val, "on") ||
-                !strcasecmp(val, "off") ||
-                !strcasecmp(val, "true") ||
-                !strcasecmp(val, "false")) {
+            if (!g_ascii_strcasecmp(val, "on") ||
+                !g_ascii_strcasecmp(val, "off") ||
+                !g_ascii_strcasecmp(val, "true") ||
+                !g_ascii_strcasecmp(val, "false")) {
                 error_setg(errp, "Boolean properties in format %s=%s"
                                  " are not supported", name, val);
                 return;
@@ -205,7 +206,8 @@ static void sparc_cpu_parse_features(const char *typename, char *features,
 void cpu_sparc_set_id(CPUSPARCState *env, unsigned int cpu)
 {
 #if !defined(TARGET_SPARC64)
-    env->mxccregs[7] = ((cpu + 8) & 0xf) << 24;
+    env->mxccregs[7] = (env->mxccregs[7] & 0x00ffffffULL)
+                      | (uint64_t)(((cpu + 8) & 0xf) << 24);
 #endif
 }
 
@@ -370,6 +372,13 @@ static const sparc_def_t sparc_defs[] = {
     },
 #else
     {
+        .name = "Cypress-CY7C601",
+        .iu_version = 0x11 << 24,
+        .fpu_version = 2 << FSR_VER_SHIFT,
+        .nwindows = 8,
+        .features = 0, /* SPARC V7, integer multiply via MULScc. */
+    },
+    {
         .name = "Fujitsu-MB86904",
         .iu_version = 0x04 << 24, /* Impl 0, ver 4 */
         .fpu_version = 4 << FSR_VER_SHIFT, /* FPU version 4 (Meiko) */
@@ -445,7 +454,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_ASR17,
     },
     {
         .name = "TI-SuperSparc-50", /* STP1020PGA */
@@ -458,7 +467,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_ASR17,
     },
     {
         .name = "TI-SuperSparc-51",
@@ -472,7 +481,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_ASR17,
     },
     {
         .name = "TI-SuperSparc-60", /* STP1020APGA */
@@ -485,7 +494,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_ASR17,
     },
     {
         .name = "TI-SuperSparc-61",
@@ -499,7 +508,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_ASR17,
     },
     {
         .name = "TI-SuperSparc-II",
@@ -513,7 +522,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_ASR17,
     },
     {
         .name = "LEON2",
@@ -721,6 +730,7 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
 {
     CPUSPARCState *env = cpu_env(cs);
     uint32_t flags = cpu_mmu_index(cs, false);
+    uint64_t key = env->npc;
 
 #ifndef CONFIG_USER_ONLY
     if (cpu_supervisor_mode(env)) {
@@ -745,6 +755,23 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
         flags |= TB_FLAG_FPU_ENABLED;
     }
 #ifndef CONFIG_USER_ONLY
+    if (env->sun4c) {
+        uint32_t insn, pa;
+
+        /*
+         * SPARC32 uses only the low half of cs_base for nPC. Key a
+         * divergent instruction by its exact bytes in the upper half.
+         * Ordinary coherent code keeps its normal multi-insn TBs.
+         */
+        if (sun4c_cached_insn(env->sun4c, env->pc, !env->psrs, &insn, &pa) &&
+            insn != ldl_be_p(env->sun4c->ram + pa)) {
+            key |= (uint64_t)insn << 32;
+            flags |= TB_FLAG_VAC_INSN;
+        }
+    }
+    if (env->sun4c && env->sun4c->fp_pending) {
+        flags |= TB_FLAG_FP_PENDING;
+    }
     if (env->fsr_qne) {
         flags |= TB_FLAG_FSR_QNE;
     }
@@ -754,7 +781,7 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
     return (TCGTBCPUState){
         .pc = env->pc,
         .flags = flags,
-        .cs_base = env->npc,
+        .cs_base = key,
     };
 }
 
@@ -897,6 +924,8 @@ static void sparc_cpu_realizefn(DeviceState *dev, Error **errp)
         return;
     }
 
+    sparc_cpu_register_gdb_regs(cs);
+
     qemu_init_vcpu(cs);
 
     scc->parent_realize(dev, errp);
@@ -991,12 +1020,31 @@ static const Property sparc_cpu_properties[] = {
 };
 
 #ifndef CONFIG_USER_ONLY
+
+#ifdef TARGET_SPARC64
+#include "monitor/hmp.h"
+
+static const MonitorDef sparc64_monitor_defs[] = {
+    { "asi", offsetof(CPUSPARCState, asi) },
+    { "pstate", offsetof(CPUSPARCState, pstate) },
+    { "cansave", offsetof(CPUSPARCState, cansave) },
+    { "canrestore", offsetof(CPUSPARCState, canrestore) },
+    { "otherwin", offsetof(CPUSPARCState, otherwin) },
+    { "wstate", offsetof(CPUSPARCState, wstate) },
+    { "cleanwin", offsetof(CPUSPARCState, cleanwin) },
+    { NULL },
+};
+#endif
+
 #include "hw/core/sysemu-cpu-ops.h"
 
 static const struct SysemuCPUOps sparc_sysemu_ops = {
     .has_work = sparc_cpu_has_work,
-    .get_phys_page_debug = sparc_cpu_get_phys_page_debug,
+    .get_phys_addr_debug = sparc_cpu_get_phys_addr_debug,
     .legacy_vmsd = &vmstate_sparc_cpu,
+#if defined(TARGET_SPARC64)
+    .monitor_defs = sparc64_monitor_defs,
+#endif
 };
 #endif
 
@@ -1091,10 +1139,9 @@ static void sparc_cpu_class_init(ObjectClass *oc, const void *data)
     cc->disas_set_info = cpu_sparc_disas_set_info;
 
 #if defined(TARGET_SPARC64) && !defined(TARGET_ABI32)
-    cc->gdb_core_xml_file = "sparc64-core.xml";
-    cc->gdb_num_core_regs = 86;
+    cc->gdb_core_xml_file = "sparc64-cpu.xml";
 #else
-    cc->gdb_num_core_regs = 72;
+    cc->gdb_core_xml_file = "sparc32-cpu.xml";
 #endif
     cc->tcg_ops = &sparc_tcg_ops;
 }

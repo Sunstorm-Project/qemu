@@ -57,6 +57,10 @@ typedef struct SDLVoiceOut {
     int initialized;
     Audiodev *dev;
     SDL_AudioDeviceID devid;
+    unsigned prefill_callbacks;
+    unsigned prefill_waits;
+    unsigned idle_callbacks;
+    bool prefill_pending;
 } SDLVoiceOut;
 
 typedef struct SDLVoiceIn {
@@ -217,6 +221,37 @@ static void sdl_callback_out(void *opaque, Uint8 *buf, int len)
     SDLVoiceOut *sdl = opaque;
     HWVoiceOut *hw = &sdl->hw;
 
+    if (!sdl->exit && sdl->prefill_callbacks) {
+        /*
+         * A guest can drain the queue and leave the voice enabled.
+         * Re-arm prefill after sustained idle, and start its bounded wait
+         * only when new data arrives. Short refill delays are not idle.
+         */
+        if (!hw->pending_emul) {
+            if (sdl->idle_callbacks < sdl->prefill_callbacks &&
+                ++sdl->idle_callbacks == sdl->prefill_callbacks) {
+                sdl->prefill_pending = true;
+                sdl->prefill_waits = 0;
+            }
+        } else {
+            sdl->idle_callbacks = 0;
+        }
+    }
+
+    if (!sdl->exit && sdl->prefill_pending) {
+        size_t target = MIN(hw->size_emul / 2,
+                            (size_t)len * sdl->prefill_callbacks);
+        bool waiting_for_data = !hw->pending_emul && !sdl->prefill_waits;
+        if (hw->pending_emul < target &&
+            (waiting_for_data ||
+             sdl->prefill_waits++ < sdl->prefill_callbacks * 2)) {
+            audio_pcm_info_clear_buf(&hw->info, buf,
+                                     len / hw->info.bytes_per_frame);
+            return;
+        }
+        sdl->prefill_pending = false;
+    }
+
     if (!sdl->exit) {
 
         while (hw->pending_emul && len) {
@@ -362,9 +397,12 @@ static int sdl_init_out(HWVoiceOut *hw, struct audsettings *as)
     audio_pcm_init_info (&hw->info, &obt_as);
     hw->samples = (spdo->has_buffer_count ? spdo->buffer_count : 4) *
         obt.samples;
-
     sdl->initialized = 1;
     sdl->exit = 0;
+    if (g_getenv("QEMU_SDL_PCM_PREFILL")) {
+        sdl->prefill_callbacks = 12;
+        sdl->prefill_pending = true;
+    }
     return 0;
 }
 
@@ -372,6 +410,13 @@ static void sdl_enable_out(HWVoiceOut *hw, bool enable)
 {
     SDLVoiceOut *sdl = (SDLVoiceOut *)hw;
 
+    if (enable && sdl->prefill_callbacks) {
+        SDL_LockAudioDevice(sdl->devid);
+        sdl->prefill_pending = true;
+        sdl->idle_callbacks = 0;
+        sdl->prefill_waits = 0;
+        SDL_UnlockAudioDevice(sdl->devid);
+    }
     SDL_PauseAudioDevice(sdl->devid, !enable);
 }
 

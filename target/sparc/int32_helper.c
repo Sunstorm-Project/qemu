@@ -20,6 +20,9 @@
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
 #include "cpu.h"
+
+/* L1 page table descriptor overlay backing (defined in hw/sparc/sun4m.c) */
+extern uint8_t l1_ptd_backing[16];
 #include "trace.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "exec/log.h"
@@ -105,6 +108,19 @@ void sparc_cpu_do_interrupt(CPUState *cs)
     CPUSPARCState *env = cpu_env(cs);
     int cwp, intno = cs->exception_index;
 
+    /* Trace data/instruction access errors and faults */
+    {
+        static int trap_trace_count;
+        if (trap_trace_count < 100 &&
+            (intno == 0x01 || intno == 0x09 || intno == 0x21 || intno == 0x29)) {
+            fprintf(stderr, "TRAP 0x%02x PC=%08x nPC=%08x "
+                    "mmuregs[0]=%08x FSR=%08x FAR=%08x\n",
+                    intno, env->pc, env->npc,
+                    env->mmuregs[0], env->mmuregs[3], env->mmuregs[4]);
+            trap_trace_count++;
+        }
+    }
+
     if (qemu_loglevel_mask(CPU_LOG_INT)) {
         static int count;
         const char *name;
@@ -127,6 +143,23 @@ void sparc_cpu_do_interrupt(CPUState *cs)
             env->def.features & CPU_FEATURE_TA0_SHUTDOWN) {
             qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
         } else {
+            /* Dump MMU state and L1 overlay before abort */
+            {
+                uint32_t l1_0, l1_1, l1_2, l1_3;
+                memcpy(&l1_0, &l1_ptd_backing[0], 4);
+                memcpy(&l1_1, &l1_ptd_backing[4], 4);
+                memcpy(&l1_2, &l1_ptd_backing[8], 4);
+                memcpy(&l1_3, &l1_ptd_backing[12], 4);
+                fprintf(stderr, "CRASH-DUMP mmuregs[0]=%08x [1]=%08x [2]=%08x "
+                        "TBR=%08x\n"
+                        "  L1[0]=%08x L1[1]=%08x L1[2]=%08x L1[3]=%08x\n"
+                        "  trap=%02x PC=%08x nPC=%08x\n",
+                        env->mmuregs[0], env->mmuregs[1], env->mmuregs[2],
+                        env->tbr,
+                        be32_to_cpu(l1_0), be32_to_cpu(l1_1),
+                        be32_to_cpu(l1_2), be32_to_cpu(l1_3),
+                        cs->exception_index, env->pc, env->npc);
+            }
             cpu_abort(cs, "Trap 0x%02x (%s) while interrupts disabled, "
                           "Error state",
                       cs->exception_index, excp_name_str(cs->exception_index));
@@ -144,19 +177,30 @@ void sparc_cpu_do_interrupt(CPUState *cs)
          * illegal FPop while in fp_exception state.  Here we are to
          * re-enter fp_exception_pending state without queuing the insn.
          *
-         * We do not model the fp_exception_pending state, but instead
+         * Except on sun4c, we skip the fp_exception_pending state and
          * skip directly to fp_exception state.  We advance pc/npc to
          * mimic delayed trap delivery as if by the subsequent insn.
          */
-        if (!env->fsr_qne) {
-            MemOpIdx oi = make_memop_idx(MO_BEUL, cpu_mmu_index(cs, true));
+        if (env->sun4c && env->sun4c->fp_pending) {
+            env->sun4c->fp_pending = false;
+        } else {
+            if (!env->fsr_qne) {
+                MemOpIdx oi = make_memop_idx(MO_BEUL, cpu_mmu_index(cs, true));
 
-            env->fsr_qne = FSR_QNE;
-            env->fq.s.addr = env->pc;
-            env->fq.s.insn = cpu_ldl_code_mmu(env, env->pc, oi, 0);
+                env->fsr_qne = FSR_QNE;
+                env->fq.s.addr = env->pc;
+                env->fq.s.insn = cpu_ldl_code_mmu(env, env->pc, oi, 0);
+            }
+            env->pc = env->npc;
+            env->npc = env->npc + 4;
+            /* Cypress delivers IEEE exceptions at the next FP operation. */
+            if (env->sun4c &&
+                (env->fsr_cexc_ftt & FSR_FTT_MASK) == FSR_FTT_IEEE_EXCP) {
+                env->sun4c->fp_pending = true;
+                cs->exception_index = -1;
+                return;
+            }
         }
-        env->pc = env->npc;
-        env->npc = env->npc + 4;
     }
 #endif
     env->psret = 0;

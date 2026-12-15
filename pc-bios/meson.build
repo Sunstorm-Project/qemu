@@ -46,6 +46,8 @@ blobs = [
   'openbios-sparc64',
   'openbios-ppc',
   'QEMU,tcx.bin',
+  'sbus-gx.fc',
+  'ss2-gx.fc',
   'QEMU,cgthree.bin',
   'pxe-e1000.rom',
   'pxe-eepro100.rom',

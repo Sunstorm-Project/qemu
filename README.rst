@@ -1,3 +1,51 @@
+Sunstorm QEMU for Solaris/SPARC
+===============================
+
+Run Solaris on emulated SPARCstation 2, 4 and 20 workstations. This
+fork is based on QEMU 11.1.4. Supply your own OpenBoot ROM for the
+selected machine and your own Solaris media or prepared guest disks.
+
+.. image:: local-dev/ss20-cde.png
+   :alt: Solaris 7 CDE on a SPARCstation 20 with four CPUs online and the GX framebuffer
+
+Choosing a workstation
+----------------------
+
+* **SS-2** — experimental sun4c, Solaris 2.5.1, serial or GX console.
+  See the `SS-2 setup guide <local-dev/SS2.md>`_.
+* **SS-4** — Solaris 7, TCX by default. See the
+  `installation and boot scripts <local-dev/README.md>`_.
+* **SS-20** — Solaris 7, four SuperSPARC-II processors, 512 MiB RAM
+  and a 1152×900 GX console. See the `SS-20 setup guide
+  <local-dev/README.md#sparcstation-20-mp>`_.
+
+Choose one card with ``-vga``. The GX model is a revision 8 CG6.
+Use ``-vga cg6`` for GX, ``-vga tcx`` on SS-4 for TCX, or
+``-vga none`` for a serial-only setup. The machine ROM is selected
+by ``-bios``. GX uses separate SS-2 and sun4m FCode images under
+``pc-bios``. To supply another GX card ROM, use
+``-global sbus-gx.romfile=/absolute/path/to/card.fc``.
+
+Quick start
+-----------
+
+With QEMU's build dependencies installed, run from the source directory::
+
+    mkdir build && cd build
+    ../configure --target-list=sparc-softmmu --enable-sdl
+    ninja qemu-system-sparc
+    cd ..
+    python3 local-dev/ss20.py --qemu ./build/qemu-system-sparc \
+        --display sdl --snapshot /path/to/ss20.rom /path/to/ss20-disks
+
+The SS-20 launcher expects OpenBoot 2.25 and prepared root, usr and
+export qcow2 disks. It applies two firmware workarounds to a temporary
+copy. The original ROM stays unchanged. The example discards disk writes
+on exit. CDE requires a guest configured to start Xsun on cgsix0.
+
+See `Solaris platform changes <SOLARIS-PATCHES.md>`_ and
+`verification and limitations <TESTING.md>`_.
+
 ===========
 QEMU README
 ===========

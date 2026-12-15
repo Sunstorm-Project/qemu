@@ -3,8 +3,8 @@
 
 #include "qemu/bswap.h"
 #include "cpu-qom.h"
-#include "exec/cpu-defs.h"
 #include "exec/cpu-interrupt.h"
+#include "exec/target_long.h"
 #include "qemu/cpu-float.h"
 
 #if !defined(TARGET_SPARC64)
@@ -399,6 +399,8 @@ typedef union {
    };
 } SparcV9MMU;
 #endif
+#include "sun4c-mmu.h"
+
 struct CPUArchState {
     target_ulong gregs[8]; /* general registers */
     target_ulong *regwptr; /* pointer to current register window */
@@ -505,7 +507,36 @@ struct CPUArchState {
     uint32_t mmubpctrv, mmubpctrc, mmubpctrs;
     uint64_t mmubpaction;
     uint64_t mmubpregs[4];
+    Sun4cMMU *sun4c;
     uint64_t prom_addr;
+    /* TLB/cache diagnostic storage (SuperSPARC POST needs write-readback).
+     * TLB has 64 entries × 16 fields per entry = 1024 slots.
+     * Address format: VA[15:12]=field, VA[9:4]=entry.
+     * Index = ((addr >> 12) & 0xf) * 64 + ((addr >> 4) & 0x3f) */
+    uint32_t tlb_diag_data[1024]; /* ASI 0x05: MMU TLB data diagnostic */
+    uint32_t tlb_diag_tag[1024];  /* ASI 0x06: MMU TLB tag diagnostic */
+    uint32_t io_tlb_diag[1024];   /* ASI 0x07: I/O TLB diagnostic */
+    uint32_t icache_tag[1024];    /* ASI 0x0C: I-cache tag diagnostic */
+    uint32_t icache_data[1024];   /* ASI 0x0D: I-cache data diagnostic */
+    uint32_t dcache_tag[1024];    /* ASI 0x0E: D-cache tag diagnostic */
+    uint32_t dcache_data[1024];   /* ASI 0x0F: D-cache data diagnostic */
+    uint32_t dtlb_fill_next;      /* Next D-TLB entry to fill (0-63) */
+    uint32_t dtlb_ptp_skip;       /* Adjacent PTPs already deposited */
+
+    /* VIVT D-cache translation overlay.
+     *
+     * SuperSPARC uses a Virtually Indexed, Virtually Tagged D-cache.
+     * Bypass (ASI 0x20) data accesses go through the D-cache, storing data
+     * at VA=PA.  Subsequent MMU-enabled accesses to the same VA hit the
+     * D-cache, returning the cached data regardless of the page table
+     * mapping.  This array records VA pages loaded by bypass so that
+     * get_physical_address can return PA=VA (the bypass identity mapping)
+     * instead of walking the page table. */
+#define SPARC_DCACHE_WAYS 4096
+    struct {
+        uint32_t va_page; /* VA & ~0xFFF, or 0 if invalid */
+        hwaddr   pa_page; /* PA & ~0xFFF */
+    } dcache_overlay[SPARC_DCACHE_WAYS];
 #endif
     float_status fp_status;
 #if defined(TARGET_SPARC64)
@@ -580,12 +611,13 @@ struct SPARCCPUClass {
 #ifndef CONFIG_USER_ONLY
 extern const VMStateDescription vmstate_sparc_cpu;
 
-hwaddr sparc_cpu_get_phys_page_debug(CPUState *cpu, vaddr addr);
+hwaddr sparc_cpu_get_phys_addr_debug(CPUState *cpu, vaddr addr);
 #endif
 
 void sparc_cpu_do_interrupt(CPUState *cpu);
 int sparc_cpu_gdb_read_register(CPUState *cpu, GByteArray *buf, int reg);
 int sparc_cpu_gdb_write_register(CPUState *cpu, uint8_t *buf, int reg);
+void sparc_cpu_register_gdb_regs(CPUState *cs);
 G_NORETURN void sparc_cpu_do_unaligned_access(CPUState *cpu, vaddr addr,
                                               MMUAccessType access_type,
                                               int mmu_idx,
@@ -738,6 +770,8 @@ trap_state* cpu_tsptr(CPUSPARCState* env);
 #define TB_FLAG_SUPER        (1 << 6)
 #define TB_FLAG_HYPER        (1 << 7)
 #define TB_FLAG_FSR_QNE      (1 << 8)
+#define TB_FLAG_FP_PENDING   (1 << 9)
+#define TB_FLAG_VAC_INSN     (1 << 10)
 #define TB_FLAG_ASI_SHIFT    24
 
 static inline bool tb_fpu_enabled(int tb_flags)

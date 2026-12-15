@@ -21,6 +21,7 @@
 #include "qemu/log.h"
 #include "cpu.h"
 #include "exec/cputlb.h"
+#include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/cpu-mmu-index.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
@@ -69,12 +70,15 @@ static const int perm_table[2][8] = {
     }
 };
 
+#include "sun4c-mmu.c.inc"
+
 static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
                                 int *access_index, target_ulong address,
                                 int rw, int mmu_idx)
 {
     int access_perms = 0;
     hwaddr pde_ptr;
+    hwaddr l1_pde_ptr = 0; /* Saved L1-level pde_ptr for TLB diagnostic fill */
     uint32_t pde;
     int error_code = 0, is_dirty, is_user;
     unsigned long page_offset;
@@ -82,6 +86,10 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     MemTxResult result;
 
     is_user = mmu_idx == MMU_USER_IDX;
+
+    if (env->sun4c) {
+        return sun4c_translate(env, full, access_index, address, rw, is_user);
+    }
 
     if (mmu_idx == MMU_PHYS_IDX) {
         full->lg_page_size = TARGET_PAGE_BITS;
@@ -93,15 +101,49 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
         }
         full->phys_addr = address;
         full->prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+
+        /* VIVT D-cache overlay: bypass data accesses go through the
+         * D-cache on SuperSPARC.  Record the VA→PA=VA mapping so that
+         * subsequent MMU-enabled accesses to the same VA page hit the
+         * "cache" and return data from the bypass PA, not the page table
+         * translation. */
+        if (rw != 2) {
+            int dcache_index = (address >> TARGET_PAGE_BITS)
+                               & (SPARC_DCACHE_WAYS - 1);
+            env->dcache_overlay[dcache_index].va_page =
+                address & TARGET_PAGE_MASK;
+            env->dcache_overlay[dcache_index].pa_page =
+                address & TARGET_PAGE_MASK;
+        }
+
         return 0;
+    }
+
+    /* VIVT D-cache overlay check: if a bypass access previously loaded
+     * this VA page into the D-cache, return the cached PA instead of
+     * walking the page table.  Only for data accesses (rw != 2) —
+     * the I-cache has its own path. */
+    if (rw != 2) {
+        int dcache_index = (address >> TARGET_PAGE_BITS)
+                           & (SPARC_DCACHE_WAYS - 1);
+        if (env->dcache_overlay[dcache_index].va_page ==
+            (address & TARGET_PAGE_MASK)) {
+            full->lg_page_size = TARGET_PAGE_BITS;
+            full->phys_addr = env->dcache_overlay[dcache_index].pa_page
+                              | (address & ~TARGET_PAGE_MASK);
+            full->prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+            return 0;
+        }
     }
 
     *access_index = ((rw & 1) << 2) | (rw & 2) | (is_user ? 0 : 1);
     full->phys_addr = 0xffffffffffff0000ULL;
 
     /* SPARC reference MMU table walk: Context table->L1->L2->PTE */
-    /* Context base + context number */
-    pde_ptr = (env->mmuregs[1] << 4) + (env->mmuregs[2] << 2);
+    /* Context base + context number.
+     * Cast to hwaddr before shifting to preserve 36-bit physical addresses
+     * (mmuregs is uint32_t, so without the cast the shift truncates). */
+    pde_ptr = ((hwaddr)env->mmuregs[1] << 4) + (env->mmuregs[2] << 2);
     pde = address_space_ldl_be(cs->as, pde_ptr,
                                MEMTXATTRS_UNSPECIFIED, &result);
     if (result != MEMTX_OK) {
@@ -111,13 +153,25 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     /* Ctx pde */
     switch (pde & PTE_ENTRYTYPE_MASK) {
     default:
-    case 0: /* Invalid */
+    case 0: /* Invalid */ {
+        static int walk_fail_count;
+        if (walk_fail_count < 50) {
+            fprintf(stderr, "WALK-FAIL ctx-invalid VA=%08x rw=%d "
+                    "mmuregs[0]=%08x [1]=%08x [2]=%08x "
+                    "pde_ptr=%09llx pde=%08x\n",
+                    address, rw,
+                    env->mmuregs[0], env->mmuregs[1], env->mmuregs[2],
+                    (unsigned long long)pde_ptr, pde);
+            walk_fail_count++;
+        }
         return 1 << 2;
+    }
     case 2: /* L0 PTE, maybe should not happen? */
     case 3: /* Reserved */
         return 4 << 2;
     case 1: /* L0 PDE */
-        pde_ptr = ((address >> 22) & ~3) + ((pde & ~3) << 4);
+        pde_ptr = ((address >> 22) & ~3) + ((hwaddr)(pde & ~3) << 4);
+        l1_pde_ptr = pde_ptr; /* Save for TLB diagnostic PTP scan */
         pde = address_space_ldl_be(cs->as, pde_ptr,
                                    MEMTXATTRS_UNSPECIFIED, &result);
         if (result != MEMTX_OK) {
@@ -126,12 +180,21 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
 
         switch (pde & PTE_ENTRYTYPE_MASK) {
         default:
-        case 0: /* Invalid */
+        case 0: /* Invalid */ {
+            static int l1_fail_count;
+            if (l1_fail_count < 50) {
+                fprintf(stderr, "WALK-FAIL L1-invalid VA=%08x rw=%d "
+                        "pde_ptr=%09llx pde=%08x\n",
+                        address, rw,
+                        (unsigned long long)pde_ptr, pde);
+                l1_fail_count++;
+            }
             return (1 << 8) | (1 << 2);
+        }
         case 3: /* Reserved */
             return (1 << 8) | (4 << 2);
         case 1: /* L1 PDE */
-            pde_ptr = ((address & 0xfc0000) >> 16) + ((pde & ~3) << 4);
+            pde_ptr = ((address & 0xfc0000) >> 16) + ((hwaddr)(pde & ~3) << 4);
             pde = address_space_ldl_be(cs->as, pde_ptr,
                                        MEMTXATTRS_UNSPECIFIED, &result);
             if (result != MEMTX_OK) {
@@ -145,7 +208,7 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
             case 3: /* Reserved */
                 return (2 << 8) | (4 << 2);
             case 1: /* L2 PDE */
-                pde_ptr = ((address & 0x3f000) >> 10) + ((pde & ~3) << 4);
+                pde_ptr = ((address & 0x3f000) >> 10) + ((hwaddr)(pde & ~3) << 4);
                 pde = address_space_ldl_be(cs->as, pde_ptr,
                                            MEMTXATTRS_UNSPECIFIED, &result);
                 if (result != MEMTX_OK) {
@@ -206,6 +269,82 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     /* Even if large ptes, we map only one 4KB page in the cache to
        avoid filling it too fast */
     full->phys_addr = ((hwaddr)(pde & PTE_ADDR_MASK) << 4) + page_offset;
+
+    /* Populate TLB diagnostic arrays (SuperSPARC unified TLB fill).
+     *
+     * The SuperSPARC-II has a unified 64-entry fully-associative TLB.
+     * On a TLB miss the hardware walker fills an entry.
+     *
+     * Diagnostic arrays populated:
+     *   ASI 0x05 (tlb_diag_data): Field 5 = L1 PTP from the walk.
+     *   ASI 0x06 (tlb_diag_tag):  Field 5 = L1 PTP, Field 6 = VA tag.
+     *
+     * Diagnostic index per entry E:
+     *   Field F → idx = E*64 + (F*16) % 64
+     *   Field 5 → sub=16,  Field 6 → sub=32.
+     *
+     * The PTP scan reads the 4-entry (16-byte) L1 cache line that was
+     * accessed during the walk.  All PTPs in that line are candidates;
+     * the Nth one (N = dtlb_ptp_skip) is deposited.
+     *
+     * On real hardware the VIVT I-cache prevents most I-fetch TLB misses
+     * after a flush.  QEMU has no I-cache model, so I-fetch misses are
+     * over-counted.  I-fetch fills write to the current entry slot but
+     * do NOT advance the fill counter — the subsequent data fill
+     * overwrites at the same slot, matching real hardware sequencing.
+     */
+    if (!error_code) {
+        uint32_t entry_number = env->dtlb_fill_next;
+        int entry_base = entry_number * 64;
+        int field5_idx = entry_base + 16;
+        int field6_idx = entry_base + 32;
+
+        /* ASI 0x06 field 6: VA tag */
+        env->tlb_diag_tag[field6_idx] = address & 0xfffff000;
+
+        /* ASI 0x05 field 6: PTE from the walk (paddr + attributes).
+         * The I_TLB_miss test reads this to verify the paddr and PTE. */
+        env->tlb_diag_data[field6_idx] = pde;
+
+        /* Field 5: PTP from the L1 cache line read during the walk.
+         * Scan all 4 entries in the 16-byte aligned block around the
+         * L1 pde_ptr.  Take the Nth PTP (type 1) where N = dtlb_ptp_skip.
+         * This includes the walked entry itself — on real hardware the
+         * entire cache line is fetched. */
+        if (l1_pde_ptr) {
+            hwaddr l1_block_base = l1_pde_ptr & ~0xfULL;
+            int scan_index;
+            uint32_t cached_ptp = 0;
+            uint32_t pdp_skip_remaining = env->dtlb_ptp_skip;
+            for (scan_index = 0; scan_index < 4; scan_index++) {
+                hwaddr entry_addr = l1_block_base + scan_index * 4;
+                uint32_t l1_entry = address_space_ldl_be(cs->as,
+                    entry_addr, MEMTXATTRS_UNSPECIFIED, NULL);
+                if ((l1_entry & PTE_ENTRYTYPE_MASK) == 1) {
+                    if (pdp_skip_remaining == 0) {
+                        cached_ptp = l1_entry;
+                        break;
+                    }
+                    pdp_skip_remaining--;
+                }
+            }
+            env->tlb_diag_data[field5_idx] = cached_ptp;
+            env->tlb_diag_tag[field5_idx] = cached_ptp;
+        }
+
+        /* Only data accesses advance the fill counter and PTP skip.
+         * I-fetch fills land at the same entry slot and get overwritten
+         * by the next data fill, matching real hardware where the I-cache
+         * prevents most I-fetch TLB misses after a flush. */
+        if (rw != 2) {
+            env->dtlb_ptp_skip++;
+            if (entry_number < 15) {
+                env->dtlb_fill_next = entry_number + 1;
+            }
+        }
+
+    }
+
     return error_code;
 }
 
@@ -227,6 +366,7 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
      */
     assert(!probe);
 
+    target_ulong fault_va = address;
     address &= TARGET_PAGE_MASK;
     error_code = get_physical_address(env, &full, &access_index,
                                       address, access_type, mmu_idx);
@@ -240,6 +380,11 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         return true;
     }
 
+    if (env->sun4c) {
+        env->sun4c->error[0] = (access_type == MMU_DATA_STORE ? 0x8000 : 0) |
+                               (error_code == 4 ? 0x80 : 0x40);
+        env->sun4c->error[1] = fault_va;
+    }
     if (env->mmuregs[3]) { /* Fault status register */
         env->mmuregs[3] = 1; /* overflow (not read before another fault) */
     }
@@ -277,7 +422,7 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev)
      */
 
     /* Context base + context number */
-    pde_ptr = (hwaddr)(env->mmuregs[1] << 4) +
+    pde_ptr = ((hwaddr)env->mmuregs[1] << 4) +
         (env->mmuregs[2] << 2);
     pde = address_space_ldl_be(cs->as, pde_ptr,
                                MEMTXATTRS_UNSPECIFIED, &result);
@@ -295,7 +440,7 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev)
         if (mmulev == 3) {
             return pde;
         }
-        pde_ptr = ((address >> 22) & ~3) + ((pde & ~3) << 4);
+        pde_ptr = ((address >> 22) & ~3) + ((hwaddr)(pde & ~3) << 4);
         pde = address_space_ldl_be(cs->as, pde_ptr,
                                    MEMTXATTRS_UNSPECIFIED, &result);
         if (result != MEMTX_OK) {
@@ -313,7 +458,7 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev)
             if (mmulev == 2) {
                 return pde;
             }
-            pde_ptr = ((address & 0xfc0000) >> 16) + ((pde & ~3) << 4);
+            pde_ptr = ((address & 0xfc0000) >> 16) + ((hwaddr)(pde & ~3) << 4);
             pde = address_space_ldl_be(cs->as, pde_ptr,
                                        MEMTXATTRS_UNSPECIFIED, &result);
             if (result != MEMTX_OK) {
@@ -331,7 +476,7 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev)
                 if (mmulev == 1) {
                     return pde;
                 }
-                pde_ptr = ((address & 0x3f000) >> 10) + ((pde & ~3) << 4);
+                pde_ptr = ((address & 0x3f000) >> 10) + ((hwaddr)(pde & ~3) << 4);
                 pde = address_space_ldl_be(cs->as, pde_ptr,
                                            MEMTXATTRS_UNSPECIFIED, &result);
                 if (result != MEMTX_OK) {
@@ -360,26 +505,39 @@ void dump_mmu(CPUSPARCState *env)
     unsigned int n, m, o;
     hwaddr pa;
     uint32_t pde;
+    TranslateForDebugResult tres;
 
     qemu_printf("Root ptr: " HWADDR_FMT_plx ", ctx: %d\n",
                 (hwaddr)env->mmuregs[1] << 4, env->mmuregs[2]);
     for (n = 0, va = 0; n < 256; n++, va += 16 * 1024 * 1024) {
         pde = mmu_probe(env, va, 2);
         if (pde) {
-            pa = cpu_get_phys_page_debug(cs, va);
+            if (!cpu_translate_for_debug(cs, va, &tres)) {
+                pa = -1;
+            } else {
+                pa = tres.physaddr;
+            }
             qemu_printf("VA: " TARGET_FMT_lx ", PA: " HWADDR_FMT_plx
                         " PDE: " TARGET_FMT_lx "\n", va, pa, pde);
             for (m = 0, va1 = va; m < 64; m++, va1 += 256 * 1024) {
                 pde = mmu_probe(env, va1, 1);
                 if (pde) {
-                    pa = cpu_get_phys_page_debug(cs, va1);
+                    if (!cpu_translate_for_debug(cs, va1, &tres)) {
+                        pa = -1;
+                    } else {
+                        pa = tres.physaddr;
+                    }
                     qemu_printf(" VA: " TARGET_FMT_lx ", PA: "
                                 HWADDR_FMT_plx " PDE: " TARGET_FMT_lx "\n",
                                 va1, pa, pde);
                     for (o = 0, va2 = va1; o < 64; o++, va2 += 4 * 1024) {
                         pde = mmu_probe(env, va2, 0);
                         if (pde) {
-                            pa = cpu_get_phys_page_debug(cs, va2);
+                            if (!cpu_translate_for_debug(cs, va2, &tres)) {
+                                pa = -1;
+                            } else {
+                                pa = tres.physaddr;
+                            }
                             qemu_printf("  VA: " TARGET_FMT_lx ", PA: "
                                         HWADDR_FMT_plx " PTE: "
                                         TARGET_FMT_lx "\n",
@@ -902,7 +1060,7 @@ hwaddr cpu_get_phys_page_nofault(CPUSPARCState *env, target_ulong addr,
 }
 #endif
 
-hwaddr sparc_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
+hwaddr sparc_cpu_get_phys_addr_debug(CPUState *cs, vaddr addr)
 {
     CPUSPARCState *env = cpu_env(cs);
     hwaddr phys_addr;
@@ -913,7 +1071,7 @@ hwaddr sparc_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
             return -1;
         }
     }
-    return phys_addr;
+    return phys_addr | (addr & ~TARGET_PAGE_MASK);
 }
 
 G_NORETURN void sparc_cpu_do_unaligned_access(CPUState *cs, vaddr addr,

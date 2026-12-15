@@ -41,6 +41,7 @@ struct IOMMUState {
     hwaddr iostart;
     qemu_irq irq;
     uint32_t version;
+    bool per_cpu_mid;
 };
 typedef struct IOMMUState IOMMUState;
 

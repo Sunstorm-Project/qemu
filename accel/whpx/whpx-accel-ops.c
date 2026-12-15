@@ -17,6 +17,7 @@
 
 #include "system/whpx.h"
 #include "system/whpx-internal.h"
+#include "system/whpx-all.h"
 #include "system/whpx-accel-ops.h"
 
 static void *whpx_cpu_thread_fn(void *arg)
@@ -80,6 +81,7 @@ static bool whpx_vcpu_thread_is_idle(CPUState *cpu)
 {
     return !whpx_irqchip_in_kernel();
 }
+
 
 static void whpx_accel_ops_class_init(ObjectClass *oc, const void *data)
 {

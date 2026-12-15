@@ -23,10 +23,11 @@
  */
 
 #include "qemu/osdep.h"
+#include "../display/sbus-gx.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "qemu/datadir.h"
-#include "cpu.h"
+#include "target/sparc/cpu.h"
 #include "exec/target_page.h"
 #include "hw/core/sysbus.h"
 #include "qemu/error-report.h"
@@ -42,20 +43,25 @@
 #include "net/net.h"
 #include "hw/core/boards.h"
 #include "hw/scsi/esp.h"
+#include "sun4-common.h"
 #include "hw/nvram/sun_nvram.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/nvram/chrp_nvram.h"
 #include "hw/nvram/fw_cfg.h"
 #include "hw/char/escc.h"
-#include "hw/nmi.h"
+#include "hw/core/nmi.h"
 #include "hw/misc/empty_slot.h"
 #include "hw/misc/unimp.h"
 #include "hw/core/irq.h"
 #include "hw/core/or-irq.h"
 #include "hw/core/loader.h"
+#include "exec/target_page.h"
 #include "elf.h"
 #include "trace.h"
 #include "qom/object.h"
+
+/* L1 page table descriptor overlay backing (referenced by int32_helper.c) */
+uint8_t l1_ptd_backing[16];
 
 /*
  * Sun4m architecture was used in the following machines:
@@ -114,10 +120,18 @@ struct Sun4mMachineClass {
     /*< public >*/
     const struct sun4m_hwdef *hwdef;
 };
+
+typedef struct Sun4mMachineState {
+    MachineState parent_obj;
+    bool openboot_nvram;
+    bool openboot_smp;
+    MemoryRegion mxcc[MAX_CPUS];
+} Sun4mMachineState;
 typedef struct Sun4mMachineClass Sun4mMachineClass;
 
 #define TYPE_SUN4M_MACHINE MACHINE_TYPE_NAME("sun4m-common")
-DECLARE_CLASS_CHECKERS(Sun4mMachineClass, SUN4M_MACHINE, TYPE_SUN4M_MACHINE)
+DECLARE_OBJ_CHECKERS(Sun4mMachineState, Sun4mMachineClass, SUN4M_MACHINE,
+                     TYPE_SUN4M_MACHINE)
 
 const char *fw_cfg_arch_key_name(uint16_t key)
 {
@@ -187,11 +201,104 @@ static void nvram_save_on_stop(void *opaque, bool running, RunState state)
                         NVRAM_PERSIST_SIZE, NULL);
 }
 
+/*
+ * Stock SPARCstation 4 OpenBoot 2.20 configuration. The IDPROM has a
+ * separate checksum and is initialized by Sun_init_header().
+ */
+static void ss4_openboot_nvram_init(uint8_t *image)
+{
+    static const struct {
+        const char *name;
+        unsigned int offset;
+        unsigned int size;
+        const char *value;
+    } strings[] = {
+        { "boot-device", 0x02a8, 0x184, "disk" },
+        { "diag-device", 0x042c, 0x184, "disk" },
+        { "input-device", 0x0769, 0x22, "ttya" },
+        { "output-device", 0x078b, 0x22, "ttya" },
+    };
+    static const uint8_t defaults[0x07ae] = {
+        [0x029e] = 5, '4', '0', '1', '2', '3',
+        [0x05b1] = 0xff,
+        [0x05b3] = 0x07,
+        [0x05b7] = 0x01, 0x22, 0x50,
+        [0x05bc] = 12,
+                   '9', '6', '0', '0', ',', '8', ',', 'n', ',', '1', ',', '-',
+        [0x05ce] = 12,
+                   '9', '6', '0', '0', ',', '8', ',', 'n', ',', '1', ',', '-',
+        [0x05e0] = 0xff,
+        [0x05e2] = 0xff,
+        [0x07ad] = 0xff,
+    };
+    const char *values[ARRAY_SIZE(strings)];
+    uint8_t checksum = 0x8b;
+
+    memcpy(image, defaults, sizeof(defaults));
+    for (size_t i = 0; i < ARRAY_SIZE(strings); i++) {
+        values[i] = strings[i].value;
+    }
+
+    for (int i = 0; i < nb_prom_envs; i++) {
+        const char *option = prom_envs[i];
+        size_t j;
+
+        for (j = 0; j < ARRAY_SIZE(strings); j++) {
+            size_t len = strlen(strings[j].name);
+
+            if (!strncmp(option, strings[j].name, len) && option[len] == '=') {
+                values[j] = option + len + 1;
+                break;
+            }
+        }
+        if (j < ARRAY_SIZE(strings)) {
+            continue;
+        }
+
+        if (!strcmp(option, "auto-boot?=true")) {
+            image[0x05b1] = 0xff;
+        } else if (!strcmp(option, "auto-boot?=false")) {
+            image[0x05b1] = 0;
+        } else if (!strcmp(option, "diag-switch?=true")) {
+            image[1] = 0xff;
+        } else if (!strcmp(option, "diag-switch?=false")) {
+            image[1] = 0;
+        } else {
+            error_report("Unsupported SS-4 OpenBoot -prom-env setting: %s",
+                         option);
+            exit(EXIT_FAILURE);
+        }
+    }
+
+    for (size_t i = 0; i < ARRAY_SIZE(strings); i++) {
+        size_t len = strlen(values[i]);
+        unsigned int offset = strings[i].offset;
+
+        if (len >= strings[i].size || len > UINT8_MAX) {
+            error_report("SS-4 OpenBoot %s is too long", strings[i].name);
+            exit(EXIT_FAILURE);
+        }
+        image[offset] = len;
+        memcpy(&image[offset + 1], values[i], len);
+    }
+
+    /*
+     * XOR residue for the 2.20 configuration. All nonzero bytes in the
+     * seeded configuration are inside this range, except diag-switch?.
+     * Leave the unused portion of the configuration zero-filled.
+     */
+    for (size_t i = 0x20; i < sizeof(defaults); i++) {
+        checksum ^= image[i];
+    }
+    image[0] = checksum;
+}
+
 static void nvram_init(Nvram *nvram, uint8_t *macaddr,
                        const char *cmdline, const char *boot_devices,
                        ram_addr_t RAM_size, uint32_t kernel_size,
                        int width, int height, int depth,
-                       int nvram_machine_id, const char *arch)
+                       int nvram_machine_id, const char *arch,
+                       bool openboot_nvram)
 {
     unsigned int i;
     uint8_t image[NVRAM_PERSIST_SIZE];
@@ -200,6 +307,20 @@ static void nvram_init(Nvram *nvram, uint8_t *macaddr,
     int loaded = 0;
 
     memset(image, '\0', sizeof(image));
+
+    if (openboot_nvram) {
+        if (nvram_file && nvram_file[0]) {
+            error_report("openboot-nvram cannot be used with QEMU_NVRAM_FILE");
+            exit(EXIT_FAILURE);
+        }
+        ss4_openboot_nvram_init(image);
+        Sun_init_header((struct Sun_nvram *)&image[0x1fd8], macaddr,
+                        nvram_machine_id);
+        for (i = 0; i < NVRAM_PERSIST_SIZE; i++) {
+            (k->write)(nvram, i, image[i]);
+        }
+        return;
+    }
 
     /* Try to load NVRAM from persistent file */
     if (nvram_file && nvram_file[0]) {
@@ -230,43 +351,34 @@ static void nvram_init(Nvram *nvram, uint8_t *macaddr,
         }
     }
 
-    if (!loaded) {
-        fprintf(stderr, "[NVRAM] no file loaded — NVRAM will be zeroed "
+    if (loaded) {
+        /* File loaded — write it verbatim to the device.
+         * The IDPROM, config variables, checksums — everything comes
+         * from the file.  We do NOT call Sun_init_header() because
+         * that would overwrite the file's IDPROM with QEMU's fake
+         * 52:54:00 MAC.  The seed file (nvram-seed.py) or a previous
+         * firmware session already has a correct IDPROM with a real
+         * Sun OUI (08:00:20). */
+        fprintf(stderr, "[NVRAM] writing %d bytes to device (verbatim from file)\n",
+                NVRAM_PERSIST_SIZE);
+        for (i = 0; i < NVRAM_PERSIST_SIZE; i++) {
+            (k->write)(nvram, i, image[i]);
+        }
+    } else {
+        /* No file — zero-fill NVRAM.  Firmware will detect bad
+         * checksum, reset config to defaults, and our save-on-stop
+         * handler persists the result for subsequent boots.
+         * We still need Sun_init_header() here as a fallback so the
+         * firmware has SOME IDPROM rather than all-zeros. */
+        fprintf(stderr, "[NVRAM] no file loaded — writing IDPROM only "
                 "(firmware will init defaults)\n");
-    }
-
-    /* ALWAYS write the IDPROM (16 bytes at offset 0x1FD8).
-     *
-     * On real Sun hardware the MAC address and host ID live in
-     * battery-backed NVRAM alongside the config variables.  The
-     * IDPROM is OUTSIDE the config-checksum area [0:0x800], so
-     * writing it never affects the firmware's config validation.
-     *
-     * Without a valid IDPROM (type byte == 0x01), the firmware
-     * treats the machine as having no identity and reinitializes
-     * ALL of NVRAM to factory defaults — even if the config area
-     * has a perfectly valid checksum.
-     *
-     * Because QEMU's MAC is deterministic (52:54:00:12:34:56 for
-     * the first NIC), Sun_init_header() always produces identical
-     * output, so re-writing over a previously-saved IDPROM is a
-     * harmless no-op. */
-    Sun_init_header((struct Sun_nvram *)&image[0x1fd8], macaddr,
-                    nvram_machine_id);
-
-    /* Config checksum: DO NOT recalculate here.
-     *
-     * When loaded from file the firmware already wrote correct
-     * checksums — touching config bytes causes rejection.
-     *
-     * When fresh (no file) the config area is all zeros; the
-     * firmware detects a bad checksum, resets config to defaults,
-     * writes its own checksum, and our save-on-stop handler
-     * persists the result for subsequent boots. */
-
-    fprintf(stderr, "[NVRAM] writing %d bytes to device\n", NVRAM_PERSIST_SIZE);
-    for (i = 0; i < NVRAM_PERSIST_SIZE; i++) {
-        (k->write)(nvram, i, image[i]);
+        Sun_init_header((struct Sun_nvram *)&image[0x1fd8], macaddr,
+                        nvram_machine_id);
+        fprintf(stderr, "[NVRAM] writing %d bytes to device\n",
+                NVRAM_PERSIST_SIZE);
+        for (i = 0; i < NVRAM_PERSIST_SIZE; i++) {
+            (k->write)(nvram, i, image[i]);
+        }
     }
 
     /* Readback verify first 2 bytes */
@@ -289,7 +401,7 @@ static void cpu_kick_irq(SPARCCPU *cpu)
     qemu_cpu_kick(cs);
 }
 
-static void cpu_set_irq(void *opaque, int irq, int level)
+void sun4_cpu_set_irq(void *opaque, int irq, int level)
 {
     SPARCCPU *cpu = opaque;
     CPUSPARCState *env = &cpu->env;
@@ -305,10 +417,6 @@ static void cpu_set_irq(void *opaque, int irq, int level)
     }
 }
 
-static void dummy_cpu_set_irq(void *opaque, int irq, int level)
-{
-}
-
 static void sun4m_cpu_reset(void *opaque)
 {
     SPARCCPU *cpu = opaque;
@@ -317,12 +425,6 @@ static void sun4m_cpu_reset(void *opaque)
     cpu_reset(cs);
 }
 
-static void cpu_halt_signal(void *opaque, int irq, int level)
-{
-    if (level && current_cpu) {
-        cpu_interrupt(current_cpu, CPU_INTERRUPT_HALT);
-    }
-}
 
 static uint64_t translate_kernel_address(void *opaque, uint64_t addr)
 {
@@ -377,9 +479,9 @@ static unsigned long sun4m_load_kernel(const char *kernel_filename,
         if (*initrd_size > 0) {
             for (i = 0; i < 64 * TARGET_PAGE_SIZE; i += TARGET_PAGE_SIZE) {
                 ptr = rom_ptr(KERNEL_LOAD_ADDR + i, 24);
-                if (ptr && ldl_be_p(ptr) == 0x48647253) { /* HdrS */
-                    stl_be_p(ptr + 16, INITRD_LOAD_ADDR);
-                    stl_be_p(ptr + 20, *initrd_size);
+                if (ptr && ldl_p(ptr) == 0x48647253) { /* HdrS */
+                    stl_p(ptr + 16, INITRD_LOAD_ADDR);
+                    stl_p(ptr + 20, *initrd_size);
                     break;
                 }
             }
@@ -388,12 +490,14 @@ static unsigned long sun4m_load_kernel(const char *kernel_filename,
     return kernel_size;
 }
 
-static void *iommu_init(hwaddr addr, uint32_t version, qemu_irq irq)
+static void *iommu_init(hwaddr addr, uint32_t version, qemu_irq irq,
+                        bool per_cpu_mid)
 {
     DeviceState *dev;
     SysBusDevice *s;
 
     dev = qdev_new(TYPE_SUN4M_IOMMU);
+    qdev_prop_set_bit(dev, "per-cpu-mid", per_cpu_mid);
     qdev_prop_set_uint32(dev, "version", version);
     s = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(s, &error_fatal);
@@ -453,7 +557,8 @@ static void *sparc32_dma_init(hwaddr dma_base,
 
 static DeviceState *slavio_intctl_init(hwaddr addr,
                                        hwaddr addrg,
-                                       qemu_irq **parent_irq)
+                                       unsigned int smp_cpus,
+                                       DeviceState **cpus)
 {
     DeviceState *dev;
     SysBusDevice *s;
@@ -464,9 +569,10 @@ static DeviceState *slavio_intctl_init(hwaddr addr,
     s = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(s, &error_fatal);
 
-    for (i = 0; i < MAX_CPUS; i++) {
+    for (i = 0; i < smp_cpus; i++) {
         for (j = 0; j < MAX_PILS; j++) {
-            sysbus_connect_irq(s, i * MAX_PILS + j, parent_irq[i][j]);
+            sysbus_connect_irq(s, i * MAX_PILS + j,
+                               qdev_get_gpio_in_named(cpus[i], "pil", j));
         }
     }
     sysbus_mmio_map(s, 0, addrg);
@@ -573,18 +679,6 @@ static void ecc_init(hwaddr base, qemu_irq irq, uint32_t version)
     }
 }
 
-static void apc_init(hwaddr power_base, qemu_irq cpu_halt)
-{
-    DeviceState *dev;
-    SysBusDevice *s;
-
-    dev = qdev_new("apc");
-    s = SYS_BUS_DEVICE(dev);
-    sysbus_realize_and_unref(s, &error_fatal);
-    /* Power management (APC) XXX: not a Slavio device */
-    sysbus_mmio_map(s, 0, power_base);
-    sysbus_connect_irq(s, 0, cpu_halt);
-}
 
 static void tcx_init(hwaddr addr, qemu_irq irq, int vram_size, int width,
                      int height, int depth)
@@ -612,27 +706,29 @@ static void tcx_init(hwaddr addr, qemu_irq irq, int vram_size, int width,
     sysbus_mmio_map(s, 4, addr + 0x0e000000ULL);
     /* 7/TEC : Transform Engine */
     sysbus_mmio_map(s, 5, addr + 0x00700000ULL);
-    /* 8/CMAP  : DAC */
+    /* 8/CMAP : BT458 DAC (legacy, kept at 0x200000 for OpenBIOS compat) */
     sysbus_mmio_map(s, 6, addr + 0x00200000ULL);
-    /* 9/THC : */
+    /* 9/THC : Cursor, video control at 0x300000 (firmware uses this) */
     if (depth == 8) {
         sysbus_mmio_map(s, 7, addr + 0x00300000ULL);
     } else {
         sysbus_mmio_map(s, 7, addr + 0x00301000ULL);
     }
-    /* 11/DHC : */
-    sysbus_mmio_map(s, 8, addr + 0x00240000ULL);
-    /* 12/ALT : */
-    sysbus_mmio_map(s, 9, addr + 0x00280000ULL);
+    /* 9b/THC mirror at 0x700000 (Solaris kernel driver uses this) */
+    sysbus_mmio_map(s, 8, addr + 0x00700000ULL);
+    /* 11/DAC-DATA : BT458 palette data at 0x240000 (real SS-4 FCode `dac`) */
+    sysbus_mmio_map(s, 9, addr + 0x00240000ULL);
+    /* 12/DAC-CTRL : BT458 address/overlay at 0x280000 (real SS-4 FCode `dhc`) */
+    sysbus_mmio_map(s, 10, addr + 0x00280000ULL);
     /* 0/DFB8 : 8-bit plane */
-    sysbus_mmio_map(s, 10, addr + 0x00800000ULL);
+    sysbus_mmio_map(s, 11, addr + 0x00800000ULL);
     /* 1/DFB24 : 24bit plane */
-    sysbus_mmio_map(s, 11, addr + 0x02000000ULL);
+    sysbus_mmio_map(s, 12, addr + 0x02000000ULL);
     /* 4/RDFB32: Raw framebuffer. Control plane */
-    sysbus_mmio_map(s, 12, addr + 0x0a000000ULL);
+    sysbus_mmio_map(s, 13, addr + 0x0a000000ULL);
     /* 9/THC24bits : NetBSD writes here even with 8-bit display: dummy */
     if (depth == 8) {
-        sysbus_mmio_map(s, 13, addr + 0x00301000ULL);
+        sysbus_mmio_map(s, 14, addr + 0x00301000ULL);
     }
 
     sysbus_connect_irq(s, 0, irq);
@@ -696,13 +792,10 @@ static void idreg_realize(DeviceState *ds, Error **errp)
     IDRegState *s = MACIO_ID_REGISTER(ds);
     SysBusDevice *dev = SYS_BUS_DEVICE(ds);
 
-    if (!memory_region_init_ram_nomigrate(&s->mem, OBJECT(ds), "sun4m.idreg",
-                                          sizeof(idreg_data), errp)) {
+    if (!memory_region_init_rom(&s->mem, OBJECT(ds), "sun4m.idreg",
+                                sizeof(idreg_data), errp)) {
         return;
     }
-
-    vmstate_register_ram_global(&s->mem);
-    memory_region_set_readonly(&s->mem, true);
     sysbus_init_mmio(dev, &s->mem);
 }
 
@@ -727,6 +820,7 @@ struct AFXState {
     SysBusDevice parent_obj;
 
     MemoryRegion mem;
+    uint32_t afx_reg;
 };
 
 /* SS-5 TCX AFX register */
@@ -742,17 +836,50 @@ static void afx_init(hwaddr addr)
     sysbus_mmio_map(s, 0, addr);
 }
 
+static uint64_t afx_mem_read(void *opaque, hwaddr addr, unsigned size)
+{
+    /*
+     * The SS-4 OBP firmware audio FCode probes my-address + 0xe000000
+     * (the AFX register at 0x6e000000) via a byte read (c@) and aborts
+     * if the result is zero.  Return non-zero so the firmware continues
+     * to create the SUNW,CS4231 device node.
+     */
+    AFXState *s = opaque;
+    uint32_t value = s->afx_reg;
+
+    /* Extract the correct byte for sub-word big-endian access */
+    if (size == 1) {
+        unsigned byte_offset = addr & 3;
+        return (value >> (8 * (3 - byte_offset))) & 0xff;
+    }
+    return value;
+}
+
+static void afx_mem_write(void *opaque, hwaddr addr,
+                          uint64_t val, unsigned size)
+{
+    AFXState *s = opaque;
+    s->afx_reg = val;
+}
+
+static const MemoryRegionOps afx_mem_ops = {
+    .read = afx_mem_read,
+    .write = afx_mem_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+};
+
 static void afx_realize(DeviceState *ds, Error **errp)
 {
     AFXState *s = TCX_AFX(ds);
     SysBusDevice *dev = SYS_BUS_DEVICE(ds);
 
-    if (!memory_region_init_ram_nomigrate(&s->mem, OBJECT(ds), "sun4m.afx",
-                                          4, errp)) {
-        return;
-    }
-
-    vmstate_register_ram_global(&s->mem);
+    s->afx_reg = 0x01000000;  /* non-zero MSB for firmware byte probe */
+    memory_region_init_io(&s->mem, OBJECT(ds), &afx_mem_ops, s,
+                          "sun4m.afx", 4);
     sysbus_init_mmio(dev, &s->mem);
 }
 
@@ -788,7 +915,7 @@ static uint64_t translate_prom_address(void *opaque, uint64_t addr)
     return addr + *base_addr - PROM_VADDR;
 }
 
-static void prom_init(hwaddr addr, const char *bios_name)
+void sun4_prom_init(hwaddr addr, const char *bios_name, bool openboot_nvram)
 {
     DeviceState *dev;
     SysBusDevice *s;
@@ -806,6 +933,22 @@ static void prom_init(hwaddr addr, const char *bios_name)
         bios_name = PROM_FILENAME;
     }
     filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, bios_name);
+    if (filename && openboot_nvram) {
+        g_autofree gchar *data = NULL;
+        g_autofree gchar *digest = NULL;
+        gsize len;
+
+        if (g_file_get_contents(filename, &data, &len, NULL)) {
+            digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+                                                 (const guchar *)data, len);
+        }
+        if (g_strcmp0(digest, "af41b8710a11262bc1ce20b7738cdaec"
+                              "2d03c2b1b2dc021e6b9ec83eb0d8b83b")) {
+            error_report("openboot-nvram requires stock SS-4 OpenBoot 2.20");
+            exit(EXIT_FAILURE);
+        }
+    }
+
     if (filename) {
         ret = load_elf(filename, NULL,
                        translate_prom_address, &addr, NULL,
@@ -828,13 +971,10 @@ static void prom_realize(DeviceState *ds, Error **errp)
     PROMState *s = OPENPROM(ds);
     SysBusDevice *dev = SYS_BUS_DEVICE(ds);
 
-    if (!memory_region_init_ram_nomigrate(&s->prom, OBJECT(ds), "sun4m.prom",
-                                          PROM_SIZE_MAX, errp)) {
+    if (!memory_region_init_rom(&s->prom, OBJECT(ds), "sun4m.prom",
+                                PROM_SIZE_MAX, errp)) {
         return;
     }
-
-    vmstate_register_ram_global(&s->prom);
-    memory_region_set_readonly(&s->prom, true);
     sysbus_init_mmio(dev, &s->prom);
 }
 
@@ -897,22 +1037,59 @@ static const TypeInfo ram_info = {
     .class_init    = ram_class_init,
 };
 
-static void cpu_devinit(const char *cpu_type, unsigned int id,
-                        uint64_t prom_addr, qemu_irq **cpu_irqs)
+/* The SS20 PROM probes each module's MXCC via its MBus slot. */
+static uint64_t ss20_mxcc_read(void *opaque, hwaddr addr, unsigned size)
+{
+    CPUSPARCState *env = opaque;
+
+    switch (addr) {
+    case 0xa04:
+        return (uint32_t)qatomic_read(&env->mxccregs[3]);
+    case 0xf04:
+        return (uint32_t)qatomic_read(&env->mxccregs[7]);
+    default:
+        return 0;
+    }
+}
+
+static void ss20_mxcc_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+    CPUSPARCState *env = opaque;
+
+    if (addr == 0xa04) {
+        uint64_t high = qatomic_read(&env->mxccregs[3]) & 0xffffffff00000000ULL;
+
+        qatomic_set(&env->mxccregs[3], high | (uint32_t)val);
+    }
+}
+
+static const MemoryRegionOps ss20_mxcc_ops = {
+    .read = ss20_mxcc_read,
+    .write = ss20_mxcc_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static DeviceState *cpu_devinit(const char *cpu_type, unsigned int id,
+                                uint64_t prom_addr, bool openboot_smp)
 {
     SPARCCPU *cpu;
     CPUSPARCState *env;
+    DeviceState *cpudev;
 
     cpu = SPARC_CPU(object_new(cpu_type));
     env = &cpu->env;
+    cpudev = DEVICE(cpu);
 
     qemu_register_reset(sun4m_cpu_reset, cpu);
-    object_property_set_bool(OBJECT(cpu), "start-powered-off", id != 0,
+    object_property_set_bool(OBJECT(cpu), "start-powered-off", id != 0 && !openboot_smp,
                              &error_abort);
-    qdev_realize_and_unref(DEVICE(cpu), NULL, &error_fatal);
+    qdev_init_gpio_in_named(cpudev, sun4_cpu_set_irq, "pil", MAX_PILS);
+    qdev_realize_and_unref(cpudev, NULL, &error_fatal);
     cpu_sparc_set_id(env, id);
-    *cpu_irqs = qemu_allocate_irqs(cpu_set_irq, cpu, MAX_PILS);
     env->prom_addr = prom_addr;
+    return cpudev;
 }
 
 static void dummy_fdc_tc(void *opaque, int irq, int level)
@@ -925,16 +1102,18 @@ static void sun4m_hw_init(MachineState *machine)
     DeviceState *slavio_intctl;
     unsigned int i;
     Nvram *nvram;
-    qemu_irq *cpu_irqs[MAX_CPUS], slavio_irq[32], slavio_cpu_irq[MAX_CPUS];
+    qemu_irq slavio_irq[32], slavio_cpu_irq[MAX_CPUS];
     qemu_irq fdc_tc;
     unsigned long kernel_size;
     uint32_t initrd_size;
     DriveInfo *fd[MAX_FD];
     FWCfgState *fw_cfg;
-    DeviceState *dev, *ms_kb_orgate, *serial_orgate;
+    DeviceState *dev, *ms_kb_orgate, *serial_orgate, *sbus3_orgate;
+    DeviceState *cpus[MAX_CPUS];
     SysBusDevice *s;
     unsigned int smp_cpus = machine->smp.cpus;
     unsigned int max_cpus = machine->smp.max_cpus;
+    bool openboot_smp = SUN4M_MACHINE(machine)->openboot_smp;
     HostMemoryBackend *ram_memdev = machine->memdev;
     MACAddr hostid;
 
@@ -945,13 +1124,22 @@ static void sun4m_hw_init(MachineState *machine)
         exit(1);
     }
 
-    /* init CPUs */
-    for(i = 0; i < smp_cpus; i++) {
-        cpu_devinit(machine->cpu_type, i, hwdef->slavio_base, &cpu_irqs[i]);
-    }
+    /* Sun OpenBoot parks the other MBus modules in its own startup loop. */
+    for (i = 0; i < smp_cpus; i++) {
+        CPUSPARCState *env;
 
-    for (i = smp_cpus; i < MAX_CPUS; i++)
-        cpu_irqs[i] = qemu_allocate_irqs(dummy_cpu_set_irq, NULL, MAX_PILS);
+        cpus[i] = cpu_devinit(machine->cpu_type, i, hwdef->slavio_base,
+                              openboot_smp);
+        env = &SPARC_CPU(cpus[i])->env;
+        if (openboot_smp && env->def.mxcc_version) {
+            MemoryRegion *mr = &SUN4M_MACHINE(machine)->mxcc[i];
+
+            memory_region_init_io(mr, OBJECT(machine), &ss20_mxcc_ops,
+                                  env, "ss20-mxcc", 0x1000);
+            memory_region_add_subregion(get_system_memory(),
+                                        0xff8c00000ULL + (i << 24), mr);
+        }
+    }
 
     /* Create and map RAM frontend */
     dev = qdev_new("memory");
@@ -965,11 +1153,13 @@ static void sun4m_hw_init(MachineState *machine)
                         hwdef->max_mem - machine->ram_size);
     }
 
-    prom_init(hwdef->slavio_base, machine->firmware);
+    sun4_prom_init(hwdef->slavio_base, machine->firmware,
+              SUN4M_MACHINE(machine)->openboot_nvram);
 
     slavio_intctl = slavio_intctl_init(hwdef->intctl_base,
                                        hwdef->intctl_base + 0x10000ULL,
-                                       cpu_irqs);
+                                       smp_cpus,
+                                       cpus);
 
     for (i = 0; i < 32; i++) {
         slavio_irq[i] = qdev_get_gpio_in(slavio_intctl, i);
@@ -986,7 +1176,8 @@ static void sun4m_hw_init(MachineState *machine)
         afx_init(hwdef->afx_base);
     }
 
-    iommu_init(hwdef->iommu_base, hwdef->iommu_version, slavio_irq[30]);
+    iommu_init(hwdef->iommu_base, hwdef->iommu_version, slavio_irq[30],
+               openboot_smp);
 
     if (hwdef->iommu_pad_base) {
         /* On the real hardware (SS-5, LX) the MMU is not padded, but aliased.
@@ -1001,6 +1192,13 @@ static void sun4m_hw_init(MachineState *machine)
                      hwdef->esp_base, slavio_irq[18],
                      hwdef->le_base, slavio_irq[16], &hostid);
 
+    /* Default graphic_width/height/depth when no -g WxHxD specified
+     * (QEMU default behaviour before commit 5f0aff17c8 accidentally
+     * dropped all three blocks). Without these, any invocation without
+     * an explicit -g fails with "Unsupported depth: 0" or
+     * "Unsupported resolution: 0 x 0" before the VGA_NONE check has a
+     * chance to gate on -nographic — surfaced as snapshot:bare boot
+     * failure. */
     if (!graphic_width) {
         graphic_width = 1024;
     }
@@ -1014,8 +1212,27 @@ static void sun4m_hw_init(MachineState *machine)
         error_report("Unsupported depth: %d", graphic_depth);
         exit (1);
     }
+    /*
+     * OR gate for SBus slot 3 level 5 interrupt (slavio bit 11 → PIL 9).
+     * Shared between TCX/CG3 (display) and CS4231 (audio).
+     */
+    sbus3_orgate = qdev_new(TYPE_OR_IRQ);
+    object_property_set_int(OBJECT(sbus3_orgate), "num-lines", 2,
+                            &error_fatal);
+    qdev_realize_and_unref(sbus3_orgate, NULL, &error_fatal);
+    qdev_connect_gpio_out(sbus3_orgate, 0, slavio_irq[11]);
+
+    if (vga_interface_type == VGA_TCX &&
+        object_dynamic_cast(OBJECT(machine), MACHINE_TYPE_NAME("SS-20"))) {
+        error_report("SS-20 has no TCX slot. Use -vga cg6, cg3 or none");
+        exit(1);
+    }
     if (vga_interface_type != VGA_NONE) {
-        if (vga_interface_type == VGA_CG3) {
+        if (vga_interface_type == VGA_CG6) {
+            sbus_gx_init(hwdef->tcx_base, qdev_get_gpio_in(sbus3_orgate, 0),
+                         "sbus-gx.fc");
+            vga_interface_created = true;
+        } else if (vga_interface_type == VGA_CG3) {
             if (graphic_depth != 8) {
                 error_report("Unsupported depth: %d", graphic_depth);
                 exit(1);
@@ -1028,8 +1245,9 @@ static void sun4m_hw_init(MachineState *machine)
                 exit(1);
             }
 
-            /* sbus irq 5 */
-            cg3_init(hwdef->tcx_base, slavio_irq[11], 0x00200000,
+            /* sbus irq 5 — through sbus3_orgate shared with CS4231 */
+            cg3_init(hwdef->tcx_base, qdev_get_gpio_in(sbus3_orgate, 0),
+                     0x00200000,
                      graphic_width, graphic_height, graphic_depth);
             vga_interface_created = true;
         } else {
@@ -1045,7 +1263,8 @@ static void sun4m_hw_init(MachineState *machine)
                 exit(1);
             }
 
-            tcx_init(hwdef->tcx_base, slavio_irq[11], 0x00200000,
+            tcx_init(hwdef->tcx_base, qdev_get_gpio_in(sbus3_orgate, 0),
+                     0x00200000,
                      graphic_width, graphic_height, graphic_depth);
             vga_interface_created = true;
         }
@@ -1118,10 +1337,6 @@ static void sun4m_hw_init(MachineState *machine)
     sysbus_connect_irq(s, 1, qdev_get_gpio_in(serial_orgate, 1));
     qdev_connect_gpio_out(serial_orgate, 0, slavio_irq[15]);
 
-    if (hwdef->apc_base) {
-        apc_init(hwdef->apc_base, qemu_allocate_irq(cpu_halt_signal, NULL, 0));
-    }
-
     if (hwdef->fd_base) {
         /* there is zero or one floppy drive */
         memset(fd, 0, sizeof(fd));
@@ -1136,23 +1351,65 @@ static void sun4m_hw_init(MachineState *machine)
                      slavio_irq[30], fdc_tc);
 
     if (hwdef->cs_base) {
-        sysbus_create_simple("sun-CS4231", hwdef->cs_base,
-                             slavio_irq[5]);
+        Object *iommu_obj;
+
+        dev = qdev_new("sun-CS4231");
+
+        /* Link to IOMMU for DMA address translation */
+        iommu_obj = object_resolve_path_type("", TYPE_SUN4M_IOMMU, NULL);
+        if (iommu_obj) {
+            object_property_set_link(OBJECT(dev), "iommu", iommu_obj,
+                                     &error_abort);
+        }
+
+        s = SYS_BUS_DEVICE(dev);
+        sysbus_realize_and_unref(s, &error_fatal);
+
+        /* Codec + APC DMA registers at cs_base (0x40 bytes) */
+        sysbus_mmio_map(s, 0, hwdef->cs_base);
+        /* CS4231 IRQ — SBus slot 3, level 5 → slavio bit 11 → PIL 9.
+         * Shares slavio_irq[11] with TCX via the sbus3_orgate OR gate. */
+        sysbus_connect_irq(s, 0, qdev_get_gpio_in(sbus3_orgate, 1));
     }
 
     if (hwdef->dbri_base) {
         /* ISDN chip with attached CS4215 audio codec */
-        /* prom space */
-        create_unimplemented_device("sun-DBRI.prom",
-                                    hwdef->dbri_base + 0x1000, 0x30);
+        if (vga_interface_type == VGA_CG6) {
+            /* OBP byte-loads the DBRI PROM before probing SBus video.
+             * An unnamed node hides subsequent siblings from Solaris.
+             * FCode: " SUNW,dbri" device-name
+             *        " disabled" encode-string " status" property
+             */
+            static const uint8_t dbri_prom[] = {
+                0xf1, 0x08, 0x09, 0x6c, 0x00, 0x00, 0x00, 0x2c,
+                0x12, 0x09, 0x53, 0x55, 0x4e, 0x57, 0x2c, 0x64,
+                0x62, 0x72, 0x69, 0x02, 0x01, 0x12, 0x08, 0x64,
+                0x69, 0x73, 0x61, 0x62, 0x6c, 0x65, 0x64, 0x01,
+                0x14, 0x12, 0x06, 0x73, 0x74, 0x61, 0x74, 0x75,
+                0x73, 0x01, 0x10, 0x00,
+            };
+            MemoryRegion *prom = g_new0(MemoryRegion, 1);
+
+            memory_region_init_rom(prom, NULL, "sun-DBRI.prom",
+                                   0x40, &error_fatal);
+            memcpy(memory_region_get_ram_ptr(prom), dbri_prom, sizeof(dbri_prom));
+            memory_region_add_subregion(get_system_memory(),
+                                        hwdef->dbri_base + 0x1000, prom);
+        } else {
+            create_unimplemented_device("sun-DBRI.prom",
+                                        hwdef->dbri_base + 0x1000, 0x30);
+        }
         /* reg space */
         create_unimplemented_device("sun-DBRI",
                                     hwdef->dbri_base + 0x10000, 0x100);
     }
 
     if (hwdef->bpp_base) {
-        /* parallel port */
-        create_unimplemented_device("sun-bpp", hwdef->bpp_base, 0x20);
+        /* parallel port with MIDI bit-bang decoder */
+        dev = qdev_new("sun-bpp");
+        s = SYS_BUS_DEVICE(dev);
+        sysbus_realize_and_unref(s, &error_fatal);
+        sysbus_mmio_map(s, 0, hwdef->bpp_base);
     }
 
     initrd_size = 0;
@@ -1160,10 +1417,16 @@ static void sun4m_hw_init(MachineState *machine)
                                     machine->initrd_filename,
                                     machine->ram_size, &initrd_size);
 
+    if (SUN4M_MACHINE(machine)->openboot_nvram && !machine->firmware) {
+        error_report("openboot-nvram requires the stock SS-4 ROM via -bios");
+        exit(EXIT_FAILURE);
+    }
+
     nvram_init(nvram, hostid.a, machine->kernel_cmdline,
                machine->boot_config.order, machine->ram_size, kernel_size,
                graphic_width, graphic_height, graphic_depth,
-               hwdef->nvram_machine_id, "Sun4m");
+               hwdef->nvram_machine_id, "Sun4m",
+               SUN4M_MACHINE(machine)->openboot_nvram);
 
     if (hwdef->ecc_base)
         ecc_init(hwdef->ecc_base, slavio_irq[28],
@@ -1350,6 +1613,16 @@ static void ss600mp_class_init(ObjectClass *oc, const void *data)
     smc->hwdef = &ss600mp_hwdef;
 }
 
+static bool ss20_get_openboot_smp(Object *obj, Error **errp)
+{
+    return SUN4M_MACHINE(obj)->openboot_smp;
+}
+
+static void ss20_set_openboot_smp(Object *obj, bool value, Error **errp)
+{
+    SUN4M_MACHINE(obj)->openboot_smp = value;
+}
+
 static void ss20_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -1399,6 +1672,11 @@ static void ss20_class_init(ObjectClass *oc, const void *data)
     mc->max_cpus = 4;
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("TI-SuperSparc-II");
     smc->hwdef = &ss20_hwdef;
+    mc->default_display = "cg6";
+    object_class_property_add_bool(oc, "openboot-smp", ss20_get_openboot_smp,
+                                   ss20_set_openboot_smp);
+    object_class_property_set_description(oc, "openboot-smp",
+        "Start all CPUs in OpenBoot and report the requesting MBus module ID");
 }
 
 static void voyager_class_init(ObjectClass *oc, const void *data)
@@ -1466,6 +1744,16 @@ static void ss_lx_class_init(ObjectClass *oc, const void *data)
     smc->hwdef = &ss_lx_hwdef;
 }
 
+static bool ss4_get_openboot_nvram(Object *obj, Error **errp)
+{
+    return SUN4M_MACHINE(obj)->openboot_nvram;
+}
+
+static void ss4_set_openboot_nvram(Object *obj, bool value, Error **errp)
+{
+    SUN4M_MACHINE(obj)->openboot_nvram = value;
+}
+
 static void ss4_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -1485,6 +1773,7 @@ static void ss4_class_init(ObjectClass *oc, const void *data)
         .dma_base     = 0x78400000,
         .esp_base     = 0x78800000,
         .le_base      = 0x78c00000,
+        .bpp_base     = 0x7c800000,
         .apc_base     = 0x6a000000,
         .afx_base     = 0x6e000000,
         .aux1_base    = 0x71900000,
@@ -1498,6 +1787,10 @@ static void ss4_class_init(ObjectClass *oc, const void *data)
     mc->desc = "Sun4m platform, SPARCstation 4";
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("Fujitsu-MB86904");
     smc->hwdef = &ss4_hwdef;
+    object_class_property_add_bool(oc, "openboot-nvram", ss4_get_openboot_nvram,
+                                   ss4_set_openboot_nvram);
+    object_class_property_set_description(oc, "openboot-nvram",
+        "Initialize in-memory NVRAM for the stock SS-4 OpenBoot 2.20 ROM");
 }
 
 static void scls_class_init(ObjectClass *oc, const void *data)
@@ -1605,6 +1898,7 @@ static const TypeInfo sun4m_machine_types[] = {
         .name           = TYPE_SUN4M_MACHINE,
         .parent         = TYPE_MACHINE,
         .class_size     = sizeof(Sun4mMachineClass),
+        .instance_size  = sizeof(Sun4mMachineState),
         .class_init     = sun4m_machine_class_init,
         .abstract       = true,
         .interfaces = (InterfaceInfo[]) {
