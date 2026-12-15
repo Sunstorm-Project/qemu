@@ -183,6 +183,24 @@ static const VMStateInfo vmstate_cwp = {
     .put = put_cwp,
 };
 #else
+static bool xcall_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+
+    return cpu->env.xcall_depth != 0;
+}
+
+static const VMStateDescription vmstate_xcall = {
+    .name = "cpu/ss20-xcall",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = xcall_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.xcall_depth, SPARCCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static bool fq_needed(void *opaque)
 {
     SPARCCPU *cpu = opaque;
@@ -331,6 +349,7 @@ const VMStateDescription vmstate_sparc_cpu = {
 #ifndef TARGET_SPARC64
     .subsections = (const VMStateDescription * const []) {
         &vmstate_fq,
+        &vmstate_xcall,
         NULL
     },
 #endif

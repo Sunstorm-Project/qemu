@@ -248,6 +248,23 @@ static void iommu_mem_write(void *opaque, hwaddr addr,
         qemu_irq_lower(s->irq);
         break;
     case IOMMU_AER:
+        /*
+         * OpenBoot withdraws secondary grants while initializing the
+         * startup mailboxes. Release reset on a new grant from module 8
+         * so a secondary cannot run ahead of that initialization.
+         */
+        if (s->per_cpu_mid && current_cpu && current_cpu->cpu_index == 0) {
+            uint32_t grants = val & ~s->regs[saddr];
+
+            for (int i = 1; i < 4; i++) {
+                CPUState *cpu = qemu_get_cpu(i);
+
+                if ((grants & (1U << i)) && cpu && cpu->halted) {
+                    cpu->halted = 0;
+                    qemu_cpu_kick(cpu);
+                }
+            }
+        }
         s->regs[saddr] = (val & IOMMU_AER_MASK) | IOMMU_AER_EN_P0_ARB;
         break;
     case IOMMU_AFSR:
@@ -387,6 +404,9 @@ static void iommu_reset(DeviceState *d)
     s->regs[IOMMU_ARBEN] = IOMMU_MID;
     s->regs[IOMMU_AFSR] = IOMMU_AFSR_RESV;
     s->regs[IOMMU_AER] = IOMMU_AER_EN_P0_ARB | IOMMU_AER_EN_P1_ARB;
+    if (s->per_cpu_mid) {
+        s->regs[IOMMU_AER] |= IOMMU_AER_EN_P2_ARB | IOMMU_AER_EN_P3_ARB;
+    }
     s->regs[IOMMU_MASK_ID] = IOMMU_TS_MASK;
 }
 

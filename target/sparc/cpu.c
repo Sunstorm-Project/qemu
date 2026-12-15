@@ -93,8 +93,23 @@ static bool sparc_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
             int pil = env->interrupt_index & 0xf;
             int type = env->interrupt_index & 0xf0;
 
+#ifndef TARGET_SPARC64
+            if (type == TT_EXTINT && pil == 15 && env->xcall_depth) {
+                /*
+                 * Keep the next cross-call pending until RETT. OpenBoot
+                 * uses one save area per CPU and unmasks its level 14
+                 * timer during calibration inside the level 15 handler.
+                 */
+                uint32_t pending = env->pil_in & MAKE_64BIT_MASK(1, 14);
+
+                if (!pending) {
+                    return false;
+                }
+                pil = 31 - clz32(pending);
+            }
+#endif
             if (type != TT_EXTINT || cpu_pil_allowed(env, pil)) {
-                cs->exception_index = env->interrupt_index;
+                cs->exception_index = type | pil;
                 sparc_cpu_do_interrupt(cs);
                 return true;
             }

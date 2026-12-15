@@ -1083,11 +1083,12 @@ static DeviceState *cpu_devinit(const char *cpu_type, unsigned int id,
     cpudev = DEVICE(cpu);
 
     qemu_register_reset(sun4m_cpu_reset, cpu);
-    object_property_set_bool(OBJECT(cpu), "start-powered-off", id != 0 && !openboot_smp,
+    object_property_set_bool(OBJECT(cpu), "start-powered-off", id != 0,
                              &error_abort);
     qdev_init_gpio_in_named(cpudev, sun4_cpu_set_irq, "pil", MAX_PILS);
     qdev_realize_and_unref(cpudev, NULL, &error_fatal);
     cpu_sparc_set_id(env, id);
+    env->ss20_smp = openboot_smp;
     env->prom_addr = prom_addr;
     return cpudev;
 }
@@ -1676,7 +1677,7 @@ static void ss20_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "openboot-smp", ss20_get_openboot_smp,
                                    ss20_set_openboot_smp);
     object_class_property_set_description(oc, "openboot-smp",
-        "Start all CPUs in OpenBoot and report the requesting MBus module ID");
+        "Release secondary CPUs on MBus grants and report per-CPU module IDs");
 }
 
 static void voyager_class_init(ObjectClass *oc, const void *data)

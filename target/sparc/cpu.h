@@ -473,6 +473,9 @@ struct CPUArchState {
     int      psrs;     /* supervisor mode (extracted from PSR) */
     int      psrps;    /* previous supervisor mode */
     int      psret;    /* enable traps */
+    uint32_t xcall_depth;  /* trap nesting inside an SS20 cross-call */
+    uint32_t prom_insns;
+    int64_t prom_deadline;
 #endif
     uint32_t psrpil;   /* interrupt blocking level */
     uint32_t pil_in;   /* incoming interrupt level bitmap */
@@ -502,6 +505,7 @@ struct CPUArchState {
     uint32_t mmu_version;
 #else
     uint32_t mmuregs[32];
+    bool ss20_smp;
     uint64_t mxccdata[4];
     uint64_t mxccregs[8];
     uint32_t mmubpctrv, mmubpctrc, mmubpctrs;

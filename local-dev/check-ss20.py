@@ -38,8 +38,18 @@ with tempfile.TemporaryDirectory() as tmp:
     # sethi %hi(ARBEN), %l4; lda [%l4] ASI_M_CTL, %l4; ba .; nop
     words = (0x29000000 | (0xe0002000 >> 10), 0xe8850000 | (0x2f << 5),
              0x10800000, 0x01000000)
-    rom.write_bytes(struct.pack('>4I', *words).ljust(512 * 1024, b'\0'))
-    for machine, expected in [('SS-20', [8, 0, 0, 0]),
-                              ('SS-20,openboot-smp=on', [8, 9, 10, 11])]:
+    # Module 8 withdraws then restores the secondary grants at AER.
+    # sethi %hi(AER), %l3; or %l3, 8, %l3; sta %g0, [%l3] 0x2f
+    # mov 15, %l5; sta %l5, [%l3] 0x2f
+    release = (0x27000000 | (0xe0001000 >> 10), 0xa614e008,
+               0xc0a4c5e0, 0xaa10200f, 0xeaa4c5e0)
+    smp = 'SS-20,openboot-smp=on'
+    for machine, code, expected in [
+        ('SS-20', release + words, [8, 0, 0, 0]),
+        (smp, words, [8, 0, 0, 0]),
+        (smp, release + words, [8, 9, 10, 11]),
+    ]:
+        program = struct.pack(f'>{len(code)}I', *code)
+        rom.write_bytes(program.ljust(512 * 1024, b'\0'))
         if probe(sys.argv[1], rom, machine) != expected:
             raise SystemExit(f'{machine}: expected {expected}')

@@ -136,6 +136,9 @@ void helper_rett(CPUSPARCState *env)
     }
     cpu_set_cwp(env, cwp);
     env->psrs = env->psrps;
+    if (env->xcall_depth) {
+        env->xcall_depth--;
+    }
 }
 
 /* XXX: use another pointer for %iN registers to avoid slow wrapping

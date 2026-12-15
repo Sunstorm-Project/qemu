@@ -3610,6 +3610,11 @@ TRANS(WRPR_tick, 64, do_wr_special, a, supervisor(dc), do_wrtick)
 static void do_wrtba(DisasContext *dc, TCGv src)
 {
     tcg_gen_mov_tl(cpu_tbr, src);
+#ifndef TARGET_SPARC64
+    /* A new trap table starts a new interrupt context. */
+    tcg_gen_st_i32(tcg_constant_i32(0), tcg_env,
+                   offsetof(CPUSPARCState, xcall_depth));
+#endif
 }
 
 TRANS(WRPR_tba, 64, do_wr_special, a, supervisor(dc), do_wrtba)
@@ -5800,12 +5805,16 @@ static void sparc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 static void sparc_tr_tb_start(DisasContextBase *db, CPUState *cs)
 {
 #if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
-    if (cpu_env(cs)->sun4c && db->host_addr[0]) {
+    if ((cpu_env(cs)->sun4c || cpu_env(cs)->ss20_smp) && db->host_addr[0]) {
         ram_addr_t offset;
         MemoryRegion *mr = memory_region_from_host(db->host_addr[0], &offset);
 
         if (mr && memory_region_is_rom(mr)) {
-            gen_helper_sun4c_boot_clock(tcg_env, tcg_constant_ptr(db->tb));
+            if (cpu_env(cs)->sun4c) {
+                gen_helper_sun4c_boot_clock(tcg_env, tcg_constant_ptr(db->tb));
+            } else {
+                gen_helper_ss20_boot_clock(tcg_env, tcg_constant_ptr(db->tb));
+            }
         }
     }
 #endif

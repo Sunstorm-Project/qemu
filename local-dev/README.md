@@ -71,12 +71,16 @@ Add `--prompt` to stop at OpenBoot, for example to enter `boot disk3 -rv`.
 Check `psrinfo -v` and `mpstat 2 4` in Solaris. Halt the guest before
 exiting QEMU with Ctrl-A then X. Firmware settings are temporary.
 
-The opt-in SS20 machine property `openboot-smp=on` starts secondary CPUs
-at reset and makes the IOMMU arbitration register identify the requesting
-MBus module. The default reset behavior stays unchanged. The launcher checks
-the SHA-256 digest and passes the original ROM directly to QEMU. Only
-the NVRAM settings are generated at startup. The SuperSPARC-II model supports the MXCC register and
-stream operations used by Solaris 7. Cache timing is not modeled.
+With `openboot-smp=on`, the boot processor releases the secondary CPUs
+when it restores their MBus arbitration grants. Each CPU sees its own
+MBus module ID. QEMU paces execution from ROM and queues a second level-15
+cross-call while the first handler is active. Execution from RAM still
+uses multithreaded TCG. The default reset behavior stays unchanged.
+
+The launcher checks the SHA-256 digest of OpenBoot 2.25 and passes the
+original ROM directly to QEMU. It generates temporary NVRAM settings.
+The SuperSPARC-II model supports the MXCC register and stream operations
+used by Solaris 7. Cache timing is not modeled.
 
 Use `--display cocoa` on macOS for the SBus GX framebuffer and keyboard.
 The launcher selects `-vga cg6` on the SS20. The emulated GX is a

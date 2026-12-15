@@ -203,6 +203,10 @@ void sparc_cpu_do_interrupt(CPUState *cs)
         }
     }
 #endif
+    if (env->ss20_smp &&
+        (env->xcall_depth || intno == (TT_EXTINT | 15))) {
+        env->xcall_depth++;
+    }
     env->psret = 0;
     cwp = cpu_cwp_dec(env, env->cwp - 1);
     cpu_set_cwp(env, cwp);

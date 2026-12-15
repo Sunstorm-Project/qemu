@@ -591,6 +591,34 @@ static uint64_t leon3_cache_control_ld(CPUSPARCState *env, target_ulong addr,
 
 #include "sun4c-asi.c.inc"
 
+/*
+ * Bound ROM fetch throughput so a polling CPU cannot exhaust the
+ * firmware's interprocessor timeout within one host scheduling slice.
+ * Use a 50 MIPS effective PROM rate, not a CPU frequency claim. Batch
+ * about 82 us at a time and allow at most 100 us of catch-up after a
+ * deschedule. RAM execution and hardware clocks are unchanged.
+ */
+void helper_ss20_boot_clock(CPUSPARCState *env, void *opaque)
+{
+    const TranslationBlock *tb = opaque;
+    int64_t now;
+
+    if (icount_enabled()) {
+        return;
+    }
+    env->prom_insns += tb->icount;
+    if (env->prom_insns < 4096) {
+        return;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    env->prom_deadline = MAX(now - 100000, env->prom_deadline) +
+                         20 * env->prom_insns;
+    env->prom_insns = 0;
+    if (env->prom_deadline > now) {
+        g_usleep((env->prom_deadline - now) / 1000);
+    }
+}
+
 uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
                        int asi, uint32_t memop)
 {

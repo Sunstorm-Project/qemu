@@ -17,7 +17,9 @@ python3 local-dev/ss2-audio-test.py
 The video test checks the actual device tree, reads back the mapped GX
 PROM bytes on both buses, exercises a private card ROM override and
 checks that the SS-20 rejects TCX. The synthetic SS-20 check expects
-only the boot processor by default and MBus IDs 8–11 with OpenBoot SMP.
+only the boot processor by default. With OpenBoot SMP it checks the
+secondary CPUs stay parked until the primary withdraws and restores
+the MBus grants, then verifies module IDs 8–11.
 The SS-2 tests cover reset, cache, SCSI, GX drawing and codec behavior.
 
 ## Private media checks
@@ -41,13 +43,18 @@ The SS-2 tests cover reset, cache, SCSI, GX drawing and codec behavior.
   confirm bindings with `pbind -q`, then stop the workers. Check host
   process CPU time separately from the guest utilization counters.
 
-The earlier launcher used modified OpenBoot code. With that launcher,
-the consolidated build on Apple Silicon completed a Solaris 7 load run
-with four online SuperSPARC-II CPUs, one bound worker per CPU, six samples
-with every CPU below 10% idle and a return to the firmware prompt.
-Process CPU time divided by elapsed time averaged 2.7 host cores during
-that run. This is a concurrency check, not a clock-speed benchmark.
-Other concurrent test runs fell below two host cores or missed a CPU.
+On Apple Silicon, stock OpenBoot 2.25 reported three CPUs for the
+three-CPU control and four CPUs for all eight sequential four-CPU cold
+boots. With concurrent test guests, six of eight four-CPU boots reached
+the banner within 45 seconds. The other two timed out. An overlapping
+Solaris load run also timed out before reaching the workers.
+
+The stock-ROM graphical test reached the CDE front panel on the GX
+framebuffer. In a separate run with the graphical test stopped, Solaris 7
+reported four online SuperSPARC-II processors. With one worker bound to
+each CPU, all four were below 10% idle for six samples. QEMU process CPU
+time divided by wall time averaged 3.89 host cores during the load. The
+guest synchronized its disks and returned to OpenBoot.
 
 ## Known limits
 
