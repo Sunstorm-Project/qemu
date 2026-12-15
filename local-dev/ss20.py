@@ -11,19 +11,11 @@ import tempfile
 ROM_SHA256 = '7a0ab6f299dcc6d72a33d119a7d7737ac0910c328ad6ffc68bd2605add1bcb43'
 
 
-def firmware(path):
-    data = bytearray(path.read_bytes())
-    if hashlib.sha256(data).hexdigest() != ROM_SHA256:
-        raise ValueError("Expected the verified SPARCstation 20 OpenBoot 2.25 ROM")
-    # The guest CPUs share a writable trap vector. Concurrent calibration
-    # can restore the clock handler while another CPU still expects the
-    # calibration handler. Keep PIL 15 and use a fixed delay-loop estimate.
-    data[0x5ce76] |= 2
-    data[0x5ce80:0x5ce88] = bytes.fromhex('27000050 01000000')
-    # OBP's level-15 cross-call saves one frame per CPU. Re-enabling traps
-    # before RETT can overwrite that frame with the restore routine itself.
-    data[0x55aa0:0x55aa4] = bytes.fromhex('01000000')
-    return data
+def stock_rom(path):
+    path = Path(path).expanduser().resolve(strict=True)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != ROM_SHA256:
+        raise ValueError("Expected the stock SPARCstation 20 OpenBoot 2.25 ROM")
+    return path
 
 
 def nvram(auto_boot=True, graphics=False):
@@ -48,14 +40,18 @@ def nvram(auto_boot=True, graphics=False):
     return data
 
 
-def command(qemu, rom, disks, cpu='TI-SuperSparc-II', display='none'):
+def board_args(qemu, rom, cpu='TI-SuperSparc-II', display='none'):
     bios = Path(__file__).resolve().parents[1] / 'pc-bios'
     if not (bios / 'sbus-gx.fc').is_file():
         raise FileNotFoundError('Missing GX FCode in ' + str(bios))
-    args = [str(qemu), '-L', str(bios), '-M', 'SS-20,openboot-smp=on',
+    return [str(qemu), '-L', str(bios), '-M', 'SS-20,openboot-smp=on',
             '-vga', 'cg6', '-cpu', cpu,
             '-smp', '4', '-m', '512', '-accel', 'tcg,thread=multi',
-            '-bios', str(rom), '-display', display, '-audio', 'none', '-net', 'none']
+            '-bios', str(stock_rom(rom)), '-display', display, '-audio', 'none', '-net', 'none']
+
+
+def command(qemu, rom, disks, cpu='TI-SuperSparc-II', display='none'):
+    args = board_args(qemu, rom, cpu, display)
     for name, target in [('root', 3), ('usr', 4), ('export', 1)]:
         image = (disks / (name + '.qcow2')).resolve(strict=True)
         args += ['-drive', 'file=' + str(image).replace(',', ',,') +
@@ -77,11 +73,9 @@ def main():
     parser.add_argument('--gx-rom', type=Path, help='override the GX FCode file')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        rom = Path(tmp) / 'openboot.bin'
         nv = Path(tmp) / 'nvram.bin'
-        rom.write_bytes(firmware(args.rom))
         nv.write_bytes(nvram(not args.prompt, args.display != 'none'))
-        cmd = command(args.qemu, rom, args.disks, args.cpu, args.display) + ['-serial', 'mon:stdio']
+        cmd = command(args.qemu, args.rom, args.disks, args.cpu, args.display) + ['-serial', 'mon:stdio']
         if args.snapshot:
             cmd.append('-snapshot')
         if args.gx_rom:

@@ -39,9 +39,10 @@ With QEMU's build dependencies installed, run from the source directory::
         --display sdl --snapshot /path/to/ss20.rom /path/to/ss20-disks
 
 The SS-20 launcher expects OpenBoot 2.25 and prepared root, usr and
-export qcow2 disks. It applies two firmware workarounds to a temporary
-copy. The original ROM stays unchanged. The example discards disk writes
-on exit. CDE requires a guest configured to start Xsun on cgsix0.
+export qcow2 disks. It verifies the stock ROM and passes its path
+directly to QEMU. SMP startup is experimental. OpenBoot may stall or
+detect fewer than four CPUs. The example discards disk writes on exit.
+CDE requires a guest configured to start Xsun on cgsix0.
 
 See `Solaris platform changes <SOLARIS-PATCHES.md>`_ and
 `verification and limitations <TESTING.md>`_.

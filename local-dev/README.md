@@ -74,11 +74,8 @@ exiting QEMU with Ctrl-A then X. Firmware settings are temporary.
 The opt-in SS20 machine property `openboot-smp=on` starts secondary CPUs
 at reset and makes the IOMMU arbitration register identify the requesting
 MBus module. The default reset behavior stays unchanged. The launcher checks
-the ROM hash before applying two workarounds to a temporary copy. It uses a
-fixed delay-loop estimate during concurrent clock calibration and keeps
-traps disabled through the firmware level-15 cross-call handler to prevent
-nested calls from overwriting its saved frame. The clock estimate is not a
-speed measurement. The SuperSPARC-II model supports the MXCC register and
+the SHA-256 digest and passes the original ROM directly to QEMU. Only
+the NVRAM settings are generated at startup. The SuperSPARC-II model supports the MXCC register and
 stream operations used by Solaris 7. Cache timing is not modeled.
 
 Use `--display cocoa` on macOS for the SBus GX framebuffer and keyboard.

@@ -29,14 +29,20 @@ The SS-2 tests cover reset, cache, SCSI, GX drawing and codec behavior.
 * SS-4: boot OpenBoot 2.20 with `-M SS-4,openboot-nvram=on` and
   `-prom-env 'auto-boot?=false'`. Verify the serial console reaches
   the firmware prompt. A complete SS-4 install was not repeated.
-* SS-20: follow the [launcher guide](local-dev/README.md#sparcstation-20-mp).
+* SS-20: run `python3 local-dev/check-ss20-rom.py /path/to/ss20.rom`
+  to check the original BIOS path and invalid-ROM rejection. Run
+  `python3 local-dev/check-ss20-boot.py "$QEMU_SPARC" /path/to/ss20.rom`
+  to check repeated diskless boots. This reports failures on a stall or
+  incorrect CPU count. A banner alone cannot verify Solaris startup.
+  Then follow the [launcher guide](local-dev/README.md#sparcstation-20-mp).
   Check the firmware CPU count before continuing. In Solaris 7, use
   `psrinfo`, `ls -l /dev/fbs/cgsix0` and `mpstat 2 7`. For load tests,
   start four compute workers, bind one to each CPU with `pbind -b`,
   confirm bindings with `pbind -q`, then stop the workers. Check host
   process CPU time separately from the guest utilization counters.
 
-On Apple Silicon the consolidated build completed a Solaris 7 load run
+The earlier launcher used modified OpenBoot code. With that launcher,
+the consolidated build on Apple Silicon completed a Solaris 7 load run
 with four online SuperSPARC-II CPUs, one bound worker per CPU, six samples
 with every CPU below 10% idle and a return to the firmware prompt.
 Process CPU time divided by elapsed time averaged 2.7 host cores during
@@ -45,7 +51,8 @@ Other concurrent test runs fell below two host cores or missed a CPU.
 
 ## Known limits
 
-SS-20 SMP startup is experimental. In repeated cold boots the firmware
+Stock OpenBoot 2.25 can stall during multiprocessor timer calibration
+before displaying the banner. In repeated cold boots the firmware
 sometimes enumerated three CPUs, including on a busy host. Solaris can
 also time out starting a secondary. Check for all four CPUs in Solaris
 before measuring performance. Host scheduling determines core placement.
