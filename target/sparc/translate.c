@@ -185,6 +185,7 @@ typedef struct DisasContext {
     bool hypervisor;
 #else
     bool sun4c;
+    bool mxcc;
     bool fsr_qne;
 #endif
 #endif
@@ -370,7 +371,12 @@ static bool use_goto_tb(DisasContext *s, target_ulong pc, target_ulong npc)
 static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx,
                         target_ulong pc, target_ulong npc)
 {
-    if (use_goto_tb(s, pc, npc))  {
+    if (s->base.tb->flags & TB_FLAG_PIL_DELAY_MASK) {
+        /* Recheck pending interrupts before chaining into a polling loop. */
+        tcg_gen_movi_tl(cpu_pc, pc);
+        tcg_gen_movi_tl(cpu_npc, npc);
+        tcg_gen_exit_tb(NULL, 0);
+    } else if (use_goto_tb(s, pc, npc)) {
         /* jump to same page: we can use a direct jump */
         tcg_gen_goto_tb(tb_slot_idx);
         tcg_gen_movi_tl(cpu_pc, pc);
@@ -1576,6 +1582,15 @@ static DisasASI resolve_asi(DisasContext *dc, int asi, MemOp memop)
                || (asi == ASI_USERDATA
                    && (dc->def->features & CPU_FEATURE_CASA))) {
         switch (asi) {
+#ifndef CONFIG_USER_ONLY
+        case ASI_M_MXCC:
+        case ASI_M_CTL: /* MBus view of the MXCC registers */
+            if (dc->mxcc) {
+                /* A stream command or poll observes virtual time. */
+                translator_io_start(&dc->base);
+            }
+            break;
+#endif
         case ASI_USERDATA:    /* User data access */
             mem_idx = MMU_USER_IDX;
             type = GET_ASI_DIRECT;
@@ -1801,6 +1816,17 @@ static void gen_helper_st_asi(TCGv_env e, TCGv a, TCGv_i64 r,
 }
 #endif
 
+static void gen_mxcc_access(DisasContext *dc, TCGv addr, int idx,
+                            MMUAccessType type)
+{
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+    if (dc->mxcc && idx != MMU_PHYS_IDX) {
+        gen_helper_mxcc_access(tcg_env, addr, tcg_constant_i32(idx),
+                               tcg_constant_i32(type));
+    }
+#endif
+}
+
 static void gen_vac_ld_i32(DisasContext *dc, TCGv_i32 dst, TCGv addr,
                            int idx, MemOp op)
 {
@@ -1815,6 +1841,7 @@ static void gen_vac_ld_i32(DisasContext *dc, TCGv_i32 dst, TCGv addr,
     }
 #endif
     tcg_gen_qemu_ld_i32(dst, addr, idx, op);
+    gen_mxcc_access(dc, addr, idx, MMU_DATA_LOAD);
 }
 
 static void gen_vac_ld_i64(DisasContext *dc, TCGv_i64 dst, TCGv addr,
@@ -1828,6 +1855,7 @@ static void gen_vac_ld_i64(DisasContext *dc, TCGv_i64 dst, TCGv addr,
     }
 #endif
     tcg_gen_qemu_ld_i64(dst, addr, idx, op);
+    gen_mxcc_access(dc, addr, idx, MMU_DATA_LOAD);
 }
 
 #ifdef TARGET_SPARC64
@@ -1936,6 +1964,7 @@ static void gen_st_asi(DisasContext *dc, DisasASI *da, TCGv src, TCGv addr)
 
     case GET_ASI_DIRECT:
         tcg_gen_qemu_st_tl(src, addr, da->mem_idx, da->memop | MO_ALIGN);
+        gen_mxcc_access(dc, addr, da->mem_idx, MMU_DATA_STORE);
         gen_sun4c_vac(dc, addr, src, NULL, da->memop, MMU_DATA_STORE);
         break;
 
@@ -1993,6 +2022,13 @@ static void gen_st_asi(DisasContext *dc, DisasASI *da, TCGv src, TCGv addr)
             }
 #endif
 
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+            /* Cache line flushes do not change the MMU registers. */
+            if (!dc->sun4c && da->asi >= ASI_M_FLUSH_PAGE &&
+                da->asi <= ASI_M_FLUSH_USER) {
+                break;
+            }
+#endif
             /* A write to a TLB register may alter page maps.  End the TB. */
             dc->npc = DYNAMIC_PC;
         }
@@ -2009,6 +2045,7 @@ static void gen_swap_asi(DisasContext *dc, DisasASI *da,
     case GET_ASI_DIRECT:
         tcg_gen_atomic_xchg_tl(dst, addr, src,
                                da->mem_idx, da->memop | MO_ALIGN);
+        gen_mxcc_access(dc, addr, da->mem_idx, MMU_DATA_STORE);
         gen_sun4c_vac(dc, addr, src, NULL, da->memop, MMU_DATA_STORE);
         break;
     default:
@@ -2043,6 +2080,7 @@ static void gen_ldstub_asi(DisasContext *dc, DisasASI *da, TCGv dst, TCGv addr)
     case GET_ASI_DIRECT:
         tcg_gen_atomic_xchg_tl(dst, addr, tcg_constant_tl(0xff),
                                da->mem_idx, MO_UB);
+        gen_mxcc_access(dc, addr, da->mem_idx, MMU_DATA_STORE);
         gen_sun4c_vac(dc, addr, tcg_constant_i32(255), NULL, MO_UB,
                       MMU_DATA_STORE);
         break;
@@ -2112,6 +2150,7 @@ static void gen_ldf_asi(DisasContext *dc, DisasASI *da, MemOp orig_size,
             addr_tmp = tcg_temp_new();
             tcg_gen_addi_tl(addr_tmp, addr, 8);
             tcg_gen_qemu_ld_i64(l64, addr_tmp, da->mem_idx, memop);
+            gen_mxcc_access(dc, addr_tmp, da->mem_idx, MMU_DATA_LOAD);
             gen_store_fpr_D(dc, rd, d64);
             gen_store_fpr_D(dc, rd + 2, l64);
             break;
@@ -2217,11 +2256,13 @@ static void gen_stf_asi(DisasContext *dc, DisasASI *da, MemOp orig_size,
         case MO_32:
             d32 = gen_load_fpr_F(dc, rd);
             tcg_gen_qemu_st_i32(d32, addr, da->mem_idx, memop | MO_ALIGN);
+            gen_mxcc_access(dc, addr, da->mem_idx, MMU_DATA_STORE);
             gen_sun4c_vac(dc, addr, d32, NULL, memop, MMU_DATA_STORE);
             break;
         case MO_64:
             d64 = gen_load_fpr_D(dc, rd);
             tcg_gen_qemu_st_i64(d64, addr, da->mem_idx, memop | MO_ALIGN_4);
+            gen_mxcc_access(dc, addr, da->mem_idx, MMU_DATA_STORE);
             gen_sun4c_vac(dc, addr, NULL, d64, memop, MMU_DATA_STORE);
             break;
         case MO_128:
@@ -2232,10 +2273,12 @@ static void gen_stf_asi(DisasContext *dc, DisasASI *da, MemOp orig_size,
                write.  */
             d64 = gen_load_fpr_D(dc, rd);
             tcg_gen_qemu_st_i64(d64, addr, da->mem_idx, memop | MO_ALIGN_16);
+            gen_mxcc_access(dc, addr, da->mem_idx, MMU_DATA_STORE);
             addr_tmp = tcg_temp_new();
             tcg_gen_addi_tl(addr_tmp, addr, 8);
             d64 = gen_load_fpr_D(dc, rd + 2);
             tcg_gen_qemu_st_i64(d64, addr_tmp, da->mem_idx, memop);
+            gen_mxcc_access(dc, addr_tmp, da->mem_idx, MMU_DATA_STORE);
             break;
         default:
             g_assert_not_reached();
@@ -2423,6 +2466,7 @@ static void gen_stda_asi(DisasContext *dc, DisasASI *da, TCGv addr, int rd)
                 tcg_gen_concat_tl_i64(t64, hi, lo);
             }
             tcg_gen_qemu_st_i64(t64, addr, da->mem_idx, da->memop | MO_ALIGN);
+            gen_mxcc_access(dc, addr, da->mem_idx, MMU_DATA_STORE);
             gen_sun4c_vac(dc, addr, NULL, t64, da->memop, MMU_DATA_STORE);
         }
         break;
@@ -4507,6 +4551,14 @@ static TCGv gen_ldst_addr(DisasContext *dc, int rs1, bool imm, int rs2_or_imm)
     }
 
     addr = gen_load_gpr(dc, rs1);
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+    if (dc->mxcc && !rs2_or_imm) {
+        /* A load may overwrite its own base before the timing lookup. */
+        tmp = tcg_temp_new();
+        tcg_gen_mov_tl(tmp, addr);
+        addr = tmp;
+    }
+#endif
     if (rs2_or_imm) {
         tmp = tcg_temp_new();
         if (imm) {
@@ -4750,6 +4802,7 @@ static bool trans_STDFQ(DisasContext *dc, arg_STDFQ *a)
     TCGv_i64 fq = tcg_temp_new_i64();
     tcg_gen_ld_i64(fq, tcg_env, offsetof(CPUSPARCState, fq.d));
     tcg_gen_qemu_st_i64(fq, addr, dc->mem_idx, MO_BEUQ | MO_ALIGN_4);
+    gen_mxcc_access(dc, addr, dc->mem_idx, MMU_DATA_STORE);
     gen_sun4c_vac(dc, addr, NULL, fq, MO_BEUQ, MMU_DATA_STORE);
 
     /* Mark the queue empty, transitioning to fp_execute state. */
@@ -4840,6 +4893,7 @@ static bool do_stfsr(DisasContext *dc, arg_r_r_ri *a, MemOp mop)
     fsr = tcg_temp_new();
     gen_helper_get_fsr(fsr, tcg_env);
     tcg_gen_qemu_st_tl(fsr, addr, dc->mem_idx, mop | MO_ALIGN);
+    gen_mxcc_access(dc, addr, dc->mem_idx, MMU_DATA_STORE);
     gen_sun4c_vac(dc, addr, fsr, NULL, mop, MMU_DATA_STORE);
     return advance_pc(dc);
 }
@@ -5814,6 +5868,7 @@ static void sparc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->def = &cpu_env(cs)->def;
 #if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
     dc->sun4c = cpu_env(cs)->sun4c != NULL;
+    dc->mxcc = cpu_env(cs)->ss20_smp && dc->def->mxcc_version;
 #endif
     dc->fpu_enabled = tb_fpu_enabled(dc->base.tb->flags);
     dc->address_mask_32bit = tb_am_enabled(dc->base.tb->flags);
@@ -5837,6 +5892,37 @@ static void sparc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->base.max_insns = MIN(dc->base.max_insns, bound);
 }
 
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+/*
+ * OpenBoot remaps its executable image into RAM before handing control
+ * to the OS. Its CPU startup service still uses instruction-counted
+ * timeouts. Identify identical firmware lines at translation time so
+ * the boot CPU uses the same timeout in either mapping. Other CPUs
+ * must be able to service the request immediately.
+ */
+static bool ss20_shadow_code(DisasContextBase *db, CPUState *cs,
+                             MemoryRegion *mr, ram_addr_t offset)
+{
+    CPUSPARCState *env = cpu_env(cs);
+    const unsigned line = 64;
+    hwaddr len = line, xlat, addr;
+    MemoryRegion *rom;
+
+    if (!env->ss20_smp || !env->psrs || !memory_region_is_ram(mr) ||
+        ROUND_DOWN(offset, line) + line > memory_region_size(mr)) {
+        return false;
+    }
+    addr = env->prom_addr | ((db->pc_first & SS20_PROM_MASK) & -line);
+    rom = address_space_translate(cs->as, addr, &xlat, &len, false,
+                                  MEMTXATTRS_UNSPECIFIED);
+    if (len != line || !memory_region_is_rom(rom)) {
+        return false;
+    }
+    return memcmp(memory_region_get_ram_ptr(mr) + ROUND_DOWN(offset, line),
+                  memory_region_get_ram_ptr(rom) + xlat, line) == 0;
+}
+#endif
+
 static void sparc_tr_tb_start(DisasContextBase *db, CPUState *cs)
 {
 #if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
@@ -5844,11 +5930,14 @@ static void sparc_tr_tb_start(DisasContextBase *db, CPUState *cs)
         ram_addr_t offset;
         MemoryRegion *mr = memory_region_from_host(db->host_addr[0], &offset);
 
-        if (mr && memory_region_is_rom(mr)) {
+        if (mr && (memory_region_is_rom(mr) ||
+                   ss20_shadow_code(db, cs, mr, offset))) {
             if (cpu_env(cs)->sun4c) {
                 gen_helper_sun4c_boot_clock(tcg_env, tcg_constant_ptr(db->tb));
             } else {
-                gen_helper_ss20_boot_clock(tcg_env, tcg_constant_ptr(db->tb));
+                gen_helper_ss20_boot_clock(
+                    tcg_env, tcg_constant_ptr(db->tb),
+                    tcg_constant_i32(!memory_region_is_rom(mr)));
             }
         }
     }
@@ -5884,6 +5973,10 @@ static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 
     insn = translator_ldl_end(cpu_env(cs), &dc->base, dc->pc, MO_BE);
 #if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+    if (dc->mxcc && (dc->pc == dcbase->pc_first || !(dc->pc & 31))) {
+        gen_mxcc_access(dc, tcg_constant_tl(dc->pc), dc->mem_idx,
+                        MMU_INST_FETCH);
+    }
     if (dc->sun4c) {
         uint32_t ram_insn = insn;
 
@@ -5936,7 +6029,7 @@ static void sparc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
             break;
         }
 
-        may_lookup = true;
+        may_lookup = !(dc->base.tb->flags & TB_FLAG_PIL_DELAY_MASK);
         if (dc->pc & 3) {
             switch (dc->pc) {
             case DYNAMIC_PC_LOOKUP:

@@ -72,6 +72,14 @@ int probe_access_flags(CPUArchState *env, vaddr addr, int size,
 #ifndef CONFIG_USER_ONLY
 
 /**
+ * tlb_lookup_full: inspect a recent translation without re-filling the TLB.
+ *
+ * Returns NULL on a miss. Consume the result before another TLB access.
+ */
+const CPUTLBEntryFull *tlb_lookup_full(CPUState *cpu, vaddr addr, int mmu_idx,
+                                      MMUAccessType access_type);
+
+/**
  * probe_access_full:
  * Like probe_access_flags, except also return into @pfull.
  *

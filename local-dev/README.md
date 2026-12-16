@@ -64,8 +64,21 @@ TCG. Networking is isolated. Use a private overlay for each disk.
 
 ```sh
 python3 local-dev/check-ss20.py /path/to/qemu-system-sparc
+python3 local-dev/check-mxcc.py /path/to/qemu-system-sparc
 python3 local-dev/ss20.py --qemu /path/to/qemu-system-sparc /path/to/ss20.rom /path/to/disks
 ```
+
+Use `--cpu TI-SuperSparc-40` for the later 3.x SM40. It connects
+directly to the MBus and supports multiprocessing in Solaris 7.
+The early 2.x revision is available as `--cpu TI-SuperSparc-40-v2`.
+Solaris 7 restricts that revision to CPU 0. Use the v2 name for the
+old Model 40 identity and cold boot when switching revisions.
+
+Use `--cpu TI-SuperSparc-51` or `--cpu TI-SuperSparc-61` for
+SuperSPARC 3.x modules with an MXCC. The default SuperSPARC-II
+also has an MXCC. Each module has its own 1 MiB external cache model.
+The timing estimates use module and MBus frequencies of 50/40, 60/40
+and 75/50 MHz respectively. Firmware MHz readings depend on the host.
 
 Use `--cpu Ross-HyperSparc-RT625` for a four-processor ROSS HyperSPARC
 system. Cold boot with `--snapshot` when trying a new CPU on existing disks.
@@ -79,17 +92,55 @@ exiting QEMU with Ctrl-A then X. Firmware settings are temporary.
 
 With `openboot-smp=on`, the boot processor releases the secondary CPUs
 when it restores their MBus arbitration grants. Each CPU sees its own
-MBus module ID. QEMU paces execution from ROM and queues a second level-15
-cross-call while the first handler is active. When WRPSR unmasks the
+MBus module ID. During discovery, OpenBoot uses a separate NVRAM byte
+for each CPU. Under multithreaded TCG, QEMU lets the secondaries clear
+their bytes before the boot CPU sends the wakeup. It then lets them
+finish their replies before OpenBoot counts them. Each phase has one
+second of virtual time shared across all secondary CPUs. An unresponsive
+CPU can still miss discovery. The firmware supplies all mailbox values.
+
+QEMU paces execution from ROM and queues a second level-15 cross-call
+while the first handler is active. When WRPSR unmasks the
 level 14 timer, QEMU allows two instructions for the new mask to take
 effect. This lets OpenBoot rearm the timer during CPU calibration.
-Execution from RAM still
-uses multithreaded TCG. The default reset behavior stays unchanged.
+OpenBoot also runs startup services from RAM. QEMU compares code at
+translation time with the corresponding 64 bytes in the mapped ROM.
+For a match, QEMU paces the caller at interrupt level zero. Solaris can
+start the next CPU from any online processor. A secondary polling in
+shadow firmware at interrupt level 15 can yield for 50 microseconds
+after 256 repeats of the same short block. This scheduling heuristic
+excludes active cross-calls and pending interrupts.
+
+When a secondary changes the MMU context table after acknowledging
+its mailbox, it waits for the caller to leave the same firmware mapping
+with traps enabled and PIL back at zero. For a return to a windowed
+wrapper, QEMU also waits for the matching stack frame to execute
+RESTORE. The wrapper can still have preemption disabled after leaving
+firmware. Under multithreaded TCG, a waiting secondary allows a caller
+one million paced firmware instructions, about 100 ms at the target
+rate. Time off the host CPU does not consume that instruction budget.
+A one-second wall-clock limit covers stopped callers and wrappers
+that never return. A VM pause interrupts the wait before the context
+table write takes effect. The secondary retries the write on resume.
+
+Priority changes on this board use CPU-local state. Pending interrupt
+lines are checked against the new mask when the translated block exits.
+Solaris polls the run queue even on idle CPUs. Under multithreaded TCG,
+repeated drops from PIL 15 to zero with the same stack and return link
+can yield the host thread for 50 microseconds every 32 repetitions if
+no hard interrupt is pending. This scheduling heuristic can also match
+busy kernel loops. The default reset behavior stays unchanged.
 
 The launcher checks the SHA-256 digest of OpenBoot 2.25 and passes the
 original ROM directly to QEMU. It generates temporary NVRAM settings.
-The SuperSPARC-II model supports the MXCC register and stream operations
-used by Solaris 7. Cache timing is not modeled.
+
+With OpenBoot SMP, MXCC modules track cache tags, references, misses
+and peer invalidations. Stream ready bits follow serial completion
+deadlines. RAM transfers execute in program order at issue time.
+Ordinary cache delays are batched and only pace a vCPU running ahead
+of the model. With `-icount`, the instruction clock drives stream
+readiness and ordinary references add no host sleeps. See the
+[timing assumptions and tests](../TESTING.md#ss-20-mxcc) for limits.
 
 Use `--display cocoa` on macOS for the SBus GX framebuffer and keyboard.
 The launcher selects `-vga cg6` on the SS20. The emulated GX is a

@@ -110,6 +110,7 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
         if (rw != 2) {
             int dcache_index = (address >> TARGET_PAGE_BITS)
                                & (SPARC_DCACHE_WAYS - 1);
+            env->dcache_overlay_populated = true;
             env->dcache_overlay[dcache_index].va_page =
                 address & TARGET_PAGE_MASK;
             env->dcache_overlay[dcache_index].pa_page =
@@ -123,7 +124,7 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
      * this VA page into the D-cache, return the cached PA instead of
      * walking the page table.  Only for data accesses (rw != 2) —
      * the I-cache has its own path. */
-    if (rw != 2) {
+    if (rw != 2 && (address & TARGET_PAGE_MASK)) {
         int dcache_index = (address >> TARGET_PAGE_BITS)
                            & (SPARC_DCACHE_WAYS - 1);
         if (env->dcache_overlay[dcache_index].va_page ==
@@ -139,6 +140,7 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     *access_index = ((rw & 1) << 2) | (rw & 2) | (is_user ? 0 : 1);
     full->phys_addr = 0xffffffffffff0000ULL;
 
+retry_walk:
     /* SPARC reference MMU table walk: Context table->L1->L2->PTE */
     /* Context base + context number.
      * Cast to hwaddr before shifting to preserve 36-bit physical addresses
@@ -249,15 +251,42 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     /* update page modified and dirty bits */
     is_dirty = (rw & 1) && !(pde & PG_MODIFIED_MASK);
     if (!(pde & PG_ACCESSED_MASK) || is_dirty) {
+        uint32_t old = pde;
+
         pde |= PG_ACCESSED_MASK;
         if (is_dirty) {
             pde |= PG_MODIFIED_MASK;
+        }
+        if (env->ss20_smp) {
+            /*
+             * Another CPU can replace a PTE or set its modified bit
+             * between the walk and writeback. Never restore a stale PTE.
+             */
+            MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+            hwaddr offset, len = sizeof(pde);
+            MemoryRegion *mr;
+
+            RCU_READ_LOCK_GUARD();
+            mr = address_space_translate(cs->as, pde_ptr, &offset, &len,
+                                         true, attrs);
+            if (len == sizeof(pde) && !(offset & 3) &&
+                memory_access_is_direct(mr, true, attrs)) {
+                uint32_t *ptr = memory_region_get_ram_ptr(mr) + offset;
+
+                if (qatomic_cmpxchg(ptr, cpu_to_be32(old), cpu_to_be32(pde))
+                    != cpu_to_be32(old)) {
+                    goto retry_walk;
+                }
+                memory_region_set_dirty(mr, offset, sizeof(pde));
+                goto updated;
+            }
         }
         address_space_stl_be(cs->as, pde_ptr, pde,
                              MEMTXATTRS_UNSPECIFIED, &result);
         assert(result == MEMTX_OK);
     }
 
+updated:
     /* the page can be put in the TLB */
     full->prot = perm_table[is_user][access_perms];
     if (!(pde & PG_MODIFIED_MASK)) {
@@ -269,6 +298,8 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     /* Even if large ptes, we map only one 4KB page in the cache to
        avoid filling it too fast */
     full->phys_addr = ((hwaddr)(pde & PTE_ADDR_MASK) << 4) + page_offset;
+
+    full->extra.sparc.cacheable = (pde & PG_CACHE_MASK) != 0;
 
     /* Populate TLB diagnostic arrays (SuperSPARC unified TLB fill).
      *
@@ -389,7 +420,11 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         env->mmuregs[3] = 1; /* overflow (not read before another fault) */
     }
     env->mmuregs[3] |= (access_index << 5) | error_code | 2;
-    env->mmuregs[4] = address; /* Fault address register */
+    /* Preserve the byte address of an explicit user text load. */
+    bool text_load = env->ss20_smp && access_type == MMU_INST_FETCH &&
+                     retaddr != 0;
+
+    env->mmuregs[4] = text_load ? fault_va : address;
 
     if ((env->mmuregs[0] & MMU_NF) || env->psret == 0)  {
         /* No fault mode: if a mapping is available, just override
@@ -400,7 +435,12 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         tlb_set_page_full(cs, mmu_idx, vaddr, &full);
         return true;
     } else {
-        if (access_type == MMU_INST_FETCH) {
+        /*
+         * LDA from a text ASI checks execute permissions, but a fault
+         * belongs to the load instruction. Only these code loads pass
+         * a TCG return address. Real instruction fetches pass zero.
+         */
+        if (access_type == MMU_INST_FETCH && !text_load) {
             cs->exception_index = TT_TFAULT;
         } else {
             cs->exception_index = TT_DFAULT;

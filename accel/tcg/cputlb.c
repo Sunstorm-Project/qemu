@@ -1560,6 +1560,17 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
 /* Load/store with atomicity primitives. */
 #include "ldst_atomicity.c.inc"
 
+const CPUTLBEntryFull *tlb_lookup_full(CPUState *cpu, vaddr addr, int mmu_idx,
+                                      MMUAccessType access_type)
+{
+    CPUTLBEntry *tlbe = tlb_entry(cpu, mmu_idx, addr);
+
+    if (!tlb_hit(tlb_read_idx(tlbe, access_type), addr)) {
+        return NULL;
+    }
+    return &cpu->neg.tlb.d[mmu_idx].fulltlb[tlb_index(cpu, mmu_idx, addr)];
+}
+
 #ifdef CONFIG_PLUGIN
 /*
  * Perform a TLB lookup and populate the qemu_plugin_hwaddr structure.
@@ -1575,17 +1586,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
 bool tlb_plugin_lookup(CPUState *cpu, vaddr addr, int mmu_idx,
                        bool is_store, struct qemu_plugin_hwaddr *data)
 {
-    CPUTLBEntry *tlbe = tlb_entry(cpu, mmu_idx, addr);
-    uintptr_t index = tlb_index(cpu, mmu_idx, addr);
     MMUAccessType access_type = is_store ? MMU_DATA_STORE : MMU_DATA_LOAD;
-    uint64_t tlb_addr = tlb_read_idx(tlbe, access_type);
-    CPUTLBEntryFull *full;
+    const CPUTLBEntryFull *full = tlb_lookup_full(cpu, addr, mmu_idx,
+                                                 access_type);
 
-    if (unlikely(!tlb_hit(tlb_addr, addr))) {
+    if (unlikely(!full)) {
         return false;
     }
-
-    full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
     data->phys_addr = full->phys_addr | (addr & ~TARGET_PAGE_MASK);
 
     /* We must have an iotlb entry for MMIO */

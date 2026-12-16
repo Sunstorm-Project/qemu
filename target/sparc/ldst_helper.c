@@ -590,21 +590,86 @@ static uint64_t leon3_cache_control_ld(CPUSPARCState *env, target_ulong addr,
 }
 
 #include "sun4c-asi.c.inc"
+#include "mxcc.c.inc"
+
+/*
+ * Firmware sweeps the cache one line at a time. A context flush already
+ * invalidates every bypass entry. Avoid clearing the entire array again
+ * for every line until a bypass access has populated it again.
+ */
+static void clear_dcache_overlay(CPUSPARCState *env)
+{
+    if (env->dcache_overlay_populated) {
+        memset(env->dcache_overlay, 0, sizeof(env->dcache_overlay));
+        env->dcache_overlay_populated = false;
+    }
+}
+
+#define SS20_MAILBOX_BASE 0xff120000fULL
+enum {
+    SS20_MAILBOX_CLEAR = 1,
+    SS20_MAILBOX_READY,
+};
+
+/*
+ * Between discovery and OS startup the secondary spins in a short
+ * PIL 15 loop in the RAM copy of OpenBoot. It still needs to poll
+ * without an IPI. Yield briefly only after repeated trips through
+ * the same small block, outside cross-calls and timer calibration.
+ */
+static void ss20_prom_poll(CPUSPARCState *env, const TranslationBlock *tb)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (!cs->cpu_index || env->prom_mailbox != SS20_MAILBOX_READY ||
+        env->xcall_depth || !env->psret || tb->icount > 4 ||
+        env->prom_poll_pc != tb->pc) {
+        env->prom_poll_pc = tb->pc;
+        env->prom_poll_count = 0;
+    } else if (++env->prom_poll_count == 256) {
+        env->prom_poll_count = 0;
+        if (tcg_cflags_has(cs, CF_PARALLEL) && !bql_locked() &&
+            !cpu_in_exclusive_context(cs) &&
+            !cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
+            g_usleep(50);
+        }
+    }
+}
 
 /*
  * Bound ROM fetch throughput so a polling CPU cannot exhaust the
  * firmware's interprocessor timeout within one host scheduling slice.
  * Use a 10 MIPS effective PROM rate, not a CPU frequency claim. Batch
  * about 410 us at a time and allow at most 100 us of catch-up after a
- * deschedule. RAM execution and hardware clocks are unchanged.
+ * deschedule. Also pace normal calls into shadow firmware.
  */
-void helper_ss20_boot_clock(CPUSPARCState *env, void *opaque)
+void helper_ss20_boot_clock(CPUSPARCState *env, void *opaque,
+                            uint32_t shadow)
 {
     const TranslationBlock *tb = opaque;
     int64_t now;
 
+    /*
+     * Solaris can migrate the thread starting the next CPU. Any online
+     * CPU can issue a firmware request at PIL 0, so pace the caller
+     * regardless of its module ID. Leave PIL 13 calibration alone.
+     */
     if (icount_enabled()) {
         return;
+    }
+    if (shadow && env->psrpil != 0) {
+        if (env->psrpil == 15) {
+            ss20_prom_poll(env, tb);
+        }
+        return;
+    }
+    if (shadow && env->psret && (env->mmuregs[0] & MMU_E)) {
+        if (unlikely(env->prom_frame)) {
+            env->prom_frame = 0;
+        }
+        if (!qatomic_read(&env->prom_caller)) {
+            qatomic_store_release(&env->prom_caller, tb->pc | SS20_PROM_MASK);
+        }
     }
     env->prom_insns += tb->icount;
     if (env->prom_insns < 4096) {
@@ -613,9 +678,112 @@ void helper_ss20_boot_clock(CPUSPARCState *env, void *opaque)
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     env->prom_deadline = MAX(now - 100000, env->prom_deadline) +
                          100 * env->prom_insns;
+    qatomic_set(&env->prom_progress,
+                qatomic_read(&env->prom_progress) + env->prom_insns);
     env->prom_insns = 0;
     if (env->prom_deadline > now) {
         g_usleep((env->prom_deadline - now) / 1000);
+    }
+}
+
+/*
+ * Stock SS20 OpenBoot uses one NVRAM byte per CPU, starting at 0x0f.
+ * The boot CPU marks itself primary (0x80) in boot mode, releases
+ * secondaries with 0xff after enabling the MMU, then marks itself
+ * primary again before sampling the replies. A descheduled secondary
+ * can clear an already-issued release or miss the discovery window.
+ *
+ * Synchronize at the two primary markers. Only actual successful stores
+ * by a secondary to its own byte count as progress. Never change the
+ * mailbox contents or infer the guest CPU count from the host.
+ */
+static void ss20_mailbox_wait(CPUSPARCState *env, uintptr_t ra)
+{
+    CPUState *self = env_cpu(env);
+    CPUState *peer;
+    unsigned phase = (env->mmuregs[0] & MMU_E) ?
+                     SS20_MAILBOX_READY : SS20_MAILBOX_CLEAR;
+
+    if (env->prom_mailbox >= phase || !tcg_cflags_has(self, CF_PARALLEL) ||
+        bql_locked() || cpu_in_exclusive_context(self)) {
+        return;
+    }
+
+    /* One budget per phase, shared by all peers and across TB retries. */
+    if (!env->prom_mailbox_deadline) {
+        env->prom_mailbox_deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                     NANOSECONDS_PER_SECOND;
+    }
+    CPU_FOREACH(peer) {
+        if (peer == self) {
+            continue;
+        }
+        while (qatomic_load_acquire(&cpu_env(peer)->prom_mailbox) < phase) {
+            if (qatomic_load_acquire(&self->exit_request)) {
+                /* Retry before issuing the primary's store. */
+                cpu_loop_exit_restore(self, ra);
+            }
+            if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >=
+                env->prom_mailbox_deadline) {
+                goto done;
+            }
+            g_usleep(100);
+        }
+    }
+done:
+    env->prom_mailbox_deadline = 0;
+    env->prom_mailbox = phase;
+}
+
+/*
+ * The secondary has acknowledged the mailbox and is installing the OS
+ * context table. If the caller is still in firmware, the secondary can
+ * send its first scheduler IPI before the caller can service it. Give
+ * the caller a chance to return. Bound the wait for a stopped peer.
+ */
+static void ss20_prom_handoff(CPUSPARCState *env, uintptr_t ra)
+{
+    CPUState *self = env_cpu(env);
+    uint32_t image = env->pc | SS20_PROM_MASK;
+    CPUState *peer;
+    int64_t deadline;
+
+    if (!self->cpu_index || env->psrpil != 15 || !env->psret ||
+        !(env->mmuregs[0] & MMU_E) || !tcg_cflags_has(self, CF_PARALLEL) ||
+        cpu_in_exclusive_context(self) || bql_locked()) {
+        return;
+    }
+
+    /* A secondary taking over the MMU is no longer a caller. */
+    env->prom_frame = 0;
+    qatomic_store_release(&env->prom_caller, 0);
+
+    /*
+     * Charge the old 100 ms at 10 MIPS to firmware execution. A slow
+     * host or a descheduled caller can take much longer to execute the
+     * same code. Keep one wall-clock guard across all peers in case a
+     * caller stops or a wrapper never restores its window.
+     */
+    deadline = g_get_monotonic_time() + G_USEC_PER_SEC;
+    CPU_FOREACH(peer) {
+        CPUSPARCState *other = cpu_env(peer);
+        uint32_t start;
+
+        if (peer == self) {
+            continue;
+        }
+        start = qatomic_read(&other->prom_progress);
+        while (qatomic_load_acquire(&other->prom_caller) == image) {
+            /* Retry the uncommitted CTPR write after a VM stop. */
+            if (qatomic_load_acquire(&self->exit_request)) {
+                cpu_loop_exit_restore(self, ra);
+            }
+            if (qatomic_read(&other->prom_progress) - start >= 1000000 ||
+                g_get_monotonic_time() >= deadline) {
+                return;
+            }
+            g_usleep(100);
+        }
     }
 }
 
@@ -643,6 +811,11 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
     switch (asi) {
     case ASI_M_MXCC: /* SuperSparc MXCC registers, or... */
     /* case ASI_LEON_CACHEREGS:  Leon3 cache control */
+        if (env->ss20_smp && !env->def.mxcc_version &&
+            addr >= 0x01c00000 && addr < 0x01c00f00) {
+            /* Direct MBus modules have no stream engine or E-cache. */
+            break;
+        }
         switch (addr) {
         case 0x00:          /* Leon3 Cache Control */
         case 0x08:          /* Leon3 Instruction Cache config */
@@ -656,12 +829,32 @@ uint64_t helper_ld_asi(CPUSPARCState *env, target_ulong addr,
             break;
         case 0x01c00100:
         case 0x01c00200:
-            /* Stream operations run synchronously. Solaris polls bit 63. */
+        case 0x01c00300: /* Reference/miss count */
             if (env->def.mxcc_version) {
-                ret = env->mxccregs[addr == 0x01c00200] | (1ULL << 63);
+                if (addr == 0x01c00300) {
+                    ret = qatomic_read(&env->mxccregs[2]);
+                } else if (env->ss20_smp) {
+                    ret = sparc_mxcc_stream_status(env, addr == 0x01c00200);
+                } else {
+                    ret = env->mxccregs[addr == 0x01c00200] | (1ULL << 63);
+                }
                 if (size == 4) {
                     ret >>= 32;
                 }
+            }
+            break;
+        case 0x01c00104:
+        case 0x01c00204:
+        case 0x01c00304:
+            if (env->def.mxcc_version && size == 4) {
+                unsigned reg = ((addr >> 8) & 3) - 1;
+
+                ret = (uint32_t)qatomic_read(&env->mxccregs[reg]);
+            }
+            break;
+        case 0x01800000 ... 0x018fffff: /* E-cache tag diagnostics */
+            if (env->ss20_smp && env->def.mxcc_version && size == 8) {
+                ret = qatomic_read(&env->mxcc.tags[mxcc_index(addr)]);
             }
             break;
         case 0x01c00e00:
@@ -926,6 +1119,11 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
     switch (asi) {
     case ASI_M_MXCC: /* SuperSparc MXCC registers, or... */
     /* case ASI_LEON_CACHEREGS:  Leon3 cache control */
+        if (env->ss20_smp && !env->def.mxcc_version &&
+            addr >= 0x01c00000 && addr < 0x01c00f00) {
+            /* Direct MBus modules have no stream engine or E-cache. */
+            break;
+        }
         switch (addr) {
         case 0x00:          /* Leon3 Cache Control */
         case 0x08:          /* Leon3 Instruction Cache config */
@@ -938,6 +1136,17 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
             }
             break;
 
+        case 0x01800000 ... 0x018fffff: /* E-cache tag diagnostics */
+            if (env->ss20_smp && env->def.mxcc_version && size == 8) {
+                qatomic_set(&env->mxcc.tags[mxcc_index(addr)],
+                            val & MXCC_TAG_MASK);
+            }
+            break;
+        case 0x01c00300:
+            if (env->ss20_smp && env->def.mxcc_version && size == 8) {
+                qatomic_set(&env->mxccregs[2], val);
+            }
+            break;
         case 0x01c00000: /* MXCC stream data register 0 */
             if (size == 8) {
                 env->mxccdata[0] = val;
@@ -978,9 +1187,7 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
         {
             int i;
 
-            if (size == 8) {
-                env->mxccregs[0] = val;
-            } else {
+            if (size != 8) {
                 qemu_log_mask(LOG_UNIMP,
                               "%08x: unimplemented access size: %d\n", addr,
                               size);
@@ -1002,15 +1209,18 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
                                           false, size, GETPC());
                 }
             }
+            if (env->ss20_smp && env->def.mxcc_version) {
+                mxcc_stream(env, val, false);
+            } else {
+                env->mxccregs[0] = val;
+            }
             break;
         }
         case 0x01c00200: /* MXCC stream destination */
         {
             int i;
 
-            if (size == 8) {
-                env->mxccregs[1] = val;
-            } else {
+            if (size != 8) {
                 qemu_log_mask(LOG_UNIMP,
                               "%08x: unimplemented access size: %d\n", addr,
                               size);
@@ -1030,6 +1240,11 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
                     sparc_raise_mmu_fault(cs, access_addr, true, false,
                                           false, size, GETPC());
                 }
+            }
+            if (env->ss20_smp && env->def.mxcc_version) {
+                mxcc_stream(env, val, true);
+            } else {
+                env->mxccregs[1] = val;
             }
             break;
         }
@@ -1111,8 +1326,7 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
             case 4: /* flush entire */
                 tlb_flush(cs);
                 /* Invalidate entire D-cache overlay */
-                memset(env->dcache_overlay, 0,
-                       sizeof(env->dcache_overlay));
+                clear_dcache_overlay(env);
                 break;
             default:
                 break;
@@ -1217,13 +1431,17 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
                 if ((oldreg ^ env->mmuregs[reg])
                     & (MMU_E | MMU_NF | env->def.mmu_bm)) {
                     tlb_flush(cs);
-                    memset(env->dcache_overlay, 0,
-                           sizeof(env->dcache_overlay));
+                    clear_dcache_overlay(env);
                 }
                 break;
             case 1: /* Context Table Pointer Register */ {
                 static int ctpr_trace_count;
-                env->mmuregs[reg] = val & env->def.mmu_ctpr_mask;
+                uint32_t ctpr = val & env->def.mmu_ctpr_mask;
+
+                if (env->ss20_smp && oldreg != ctpr) {
+                    ss20_prom_handoff(env, GETPC());
+                }
+                env->mmuregs[reg] = ctpr;
                 if (ctpr_trace_count < 20) {
                     fprintf(stderr, "CTPR=%08x (PA=%09llx) PC=%08x\n",
                             env->mmuregs[reg],
@@ -1239,8 +1457,7 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
                     /* we flush when the MMU context changes because
                        QEMU has no MMU context support */
                     tlb_flush(cs);
-                    memset(env->dcache_overlay, 0,
-                           sizeof(env->dcache_overlay));
+                    clear_dcache_overlay(env);
                 }
                 break;
             case 3: /* Synchronous Fault Status Register with Clear */
@@ -1313,7 +1530,7 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
     case ASI_M_FLUSH_REGION: /* I/D-cache flush region */
     case ASI_M_FLUSH_CTX:    /* I/D-cache flush context */
     case ASI_M_FLUSH_USER:   /* I/D-cache flush user */
-        memset(env->dcache_overlay, 0, sizeof(env->dcache_overlay));
+        clear_dcache_overlay(env);
         break;
     case 0x21 ... 0x2f: /* MMU passthrough, 0x100000000 to 0xfffffffff */
         {
@@ -1321,10 +1538,26 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
             hwaddr access_addr = (hwaddr)addr | ((hwaddr)(asi & 0xf) << 32);
 
             switch (size) {
-            case 1:
+            case 1: {
+                bool mailbox = env->ss20_smp &&
+                               access_addr == SS20_MAILBOX_BASE + cs->cpu_index;
+
+                if (mailbox && !cs->cpu_index && (uint8_t)val == 0x80) {
+                    ss20_mailbox_wait(env, GETPC());
+                }
                 address_space_stb(cs->as, access_addr, val,
                                   MEMTXATTRS_UNSPECIFIED, &result);
+                if (mailbox && cs->cpu_index && result == MEMTX_OK) {
+                    if ((uint8_t)val == 0) {
+                        qatomic_store_release(&env->prom_mailbox,
+                                              SS20_MAILBOX_CLEAR);
+                    } else if ((uint8_t)val == 0x90) {
+                        qatomic_store_release(&env->prom_mailbox,
+                                              SS20_MAILBOX_READY);
+                    }
+                }
                 break;
+            }
             case 2:
                 address_space_stw_be(cs->as, access_addr, val,
                                      MEMTXATTRS_UNSPECIFIED, &result);
@@ -1350,10 +1583,21 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
                   Turbosparc snoop RAM */
     case 0x32: /* store buffer control or Turbosparc page table
                   descriptor diagnostic */
-    case 0x36: /* I-cache flash clear */
-    case 0x37: /* D-cache flash clear */
+    case ASI_M_IC_FLCLEAR:
+    case ASI_M_DC_FLCLEAR:
     {
         static int noop_asi_wr_count;
+
+        if (env->ss20_smp && env->def.mxcc_version && !(addr & (1U << 31))) {
+            if (asi == ASI_M_IC_FLCLEAR) {
+                memset(env->mxcc.insn, 0, sizeof(env->mxcc.insn));
+                break;
+            }
+            if (asi == ASI_M_DC_FLCLEAR) {
+                memset(env->mxcc.data, 0, sizeof(env->mxcc.data));
+                break;
+            }
+        }
         if (noop_asi_wr_count < 50) {
             fprintf(stderr, "ASI-WR asi=0x%02x addr=%08x val=%08llx size=%d PC=%08x\n",
                     asi, (uint32_t)addr, (unsigned long long)val, size, env->pc);

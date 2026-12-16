@@ -8,8 +8,9 @@ import subprocess
 import tempfile
 
 
-CPU_MODELS = ('TI-SuperSparc-50', 'TI-SuperSparc-60', 'TI-SuperSparc-II',
-              'TI-SuperSparc-51', 'Ross-HyperSparc-RT625')
+CPU_MODELS = ('TI-SuperSparc-40', 'TI-SuperSparc-40-v2',
+              'TI-SuperSparc-50', 'TI-SuperSparc-60', 'TI-SuperSparc-II',
+              'TI-SuperSparc-51', 'TI-SuperSparc-61', 'Ross-HyperSparc-RT625')
 ROM_SHA256 = '7a0ab6f299dcc6d72a33d119a7d7737ac0910c328ad6ffc68bd2605add1bcb43'
 
 

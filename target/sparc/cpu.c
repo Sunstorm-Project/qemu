@@ -73,6 +73,10 @@ static void sparc_cpu_reset_hold(Object *obj, ResetType type)
     cpu_tsptr(env)->tt = TT_POWER_ON_RESET;
     env->lsu = 0;
 #else
+    if (env->ss20_smp && env->def.mxcc_version) {
+        memset(env->mxccregs, 0, 4 * sizeof(uint64_t));
+        memset(env->mxccdata, 0, sizeof(env->mxccdata));
+    }
     env->mmuregs[0] &= ~(MMU_E | MMU_NF);
     env->mmuregs[0] |= env->def.mmu_bm;
     if (env->def.hypersparc) {
@@ -481,10 +485,24 @@ static const sparc_def_t sparc_defs[] = {
         .features = CPU_DEFAULT_FEATURES,
     },
     {
-        .name = "TI-SuperSparc-40", /* STP1020NPGA */
+        .name = "TI-SuperSparc-40-v2", /* Early SM40, uniprocessor */
         .iu_version = 0x41000000, /* SuperSPARC 2.x */
         .fpu_version = 0 << FSR_VER_SHIFT,
         .mmu_version = 0x00000800, /* SuperSPARC 2.x, no MXCC */
+        .mmu_bm = 0x00002000,
+        .mmu_ctpr_mask = 0xffffffc0,
+        .mmu_cxr_mask = 0x0000ffff,
+        .mmu_sfsr_mask = 0xffffffff,
+        .mmu_trcr_mask = 0xffffffff,
+        .nwindows = 8,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_ASR17,
+    },
+    {
+        /* Later SM40 (501-2358/2570) supports MP without an MXCC. */
+        .name = "TI-SuperSparc-40",
+        .iu_version = 0x40000000, /* SuperSPARC 3.x */
+        .fpu_version = 0 << FSR_VER_SHIFT,
+        .mmu_version = 0x01000800, /* MBus mode, no MXCC */
         .mmu_bm = 0x00002000,
         .mmu_ctpr_mask = 0xffffffc0,
         .mmu_cxr_mask = 0x0000ffff,
@@ -517,6 +535,8 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
+        .mxcc_mhz = 50,
+        .mbus_mhz = 40,
         .nwindows = 8,
         .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_ASR17,
     },
@@ -535,7 +555,7 @@ static const sparc_def_t sparc_defs[] = {
     },
     {
         .name = "TI-SuperSparc-61",
-        .iu_version = 0x44000000, /* SuperSPARC 3.x */
+        .iu_version = 0x40000000, /* SuperSPARC 3.x */
         .fpu_version = 0 << FSR_VER_SHIFT,
         .mmu_version = 0x01000000, /* SuperSPARC 3.x, MXCC */
         .mmu_bm = 0x00002000,
@@ -544,6 +564,8 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
+        .mxcc_mhz = 60,
+        .mbus_mhz = 40, /* SM61 501-2571, SuperSPARC 3.x */
         .nwindows = 8,
         .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_ASR17,
     },
@@ -558,6 +580,8 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
+        .mxcc_mhz = 75,
+        .mbus_mhz = 50,
         .nwindows = 8,
         .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_ASR17,
     },
@@ -804,6 +828,24 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
             insn != ldl_be_p(env->sun4c->ram + pa)) {
             key |= (uint64_t)insn << 32;
             flags |= TB_FLAG_VAC_INSN;
+        }
+    }
+    /*
+     * Direct chains stay within a page. Crossing the shadow image
+     * therefore reaches this lookup. A trap is not a firmware return.
+     * For a windowed call the wrapper can still have preemption disabled
+     * on return from the PROM. Release its peer on the matching RESTORE.
+     */
+    uint32_t caller = qatomic_read(&env->prom_caller);
+    if (unlikely(caller && env->psret && !env->psrpil &&
+                 (env->pc | SS20_PROM_MASK) != caller)) {
+        if (!env->psrs) {
+            env->prom_frame = 0;
+        } else if (!env->prom_frame && env->pc == env->regwptr[WREG_O7] + 8) {
+            env->prom_frame = env->regwptr[WREG_SP];
+        }
+        if (!env->prom_frame) {
+            qatomic_store_release(&env->prom_caller, 0);
         }
     }
     flags |= (env->pil_delay & 3) << TB_FLAG_PIL_DELAY_SHIFT;

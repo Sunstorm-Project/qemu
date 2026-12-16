@@ -22,6 +22,9 @@
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "trace.h"
+#ifndef CONFIG_USER_ONLY
+#include "exec/translation-block.h"
+#endif
 
 void cpu_set_cwp(CPUSPARCState *env, int new_cwp)
 {
@@ -162,16 +165,47 @@ void helper_restore(CPUSPARCState *env)
     if (env->wim & (1 << cwp)) {
         cpu_raise_exception_ra(env, TT_WIN_UNF, GETPC());
     }
+    if (unlikely(env->prom_frame && env->psret &&
+                 env->prom_frame == env->regwptr[WREG_SP])) {
+        env->prom_frame = 0;
+        qatomic_store_release(&env->prom_caller, 0);
+    }
     cpu_set_cwp(env, cwp);
 }
+
+#ifndef CONFIG_USER_ONLY
+/*
+ * A guest without a halt instruction can poll the run queue by raising
+ * and restoring PIL in a tight loop. Back off only on repeated unmask
+ * operations from the same stack and return address, with no pending
+ * interrupt. A bounded sleep keeps polling even without a wakeup IPI.
+ */
+static void ss20_poll_yield(CPUSPARCState *env)
+{
+    CPUState *cs = env_cpu(env);
+    uint32_t sp = env->regwptr[WREG_SP];
+    uint32_t link = env->regwptr[WREG_O7];
+
+    if (sp != env->poll_sp || link != env->poll_link) {
+        env->poll_link = link;
+        env->poll_sp = sp;
+        env->poll_count = 0;
+    } else if (++env->poll_count == 32) {
+        env->poll_count = 0;
+        if (tcg_cflags_has(cs, CF_PARALLEL) && !bql_locked() &&
+            !cpu_in_exclusive_context(cs) &&
+            !cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
+            g_usleep(50);
+        }
+    }
+}
+#endif
 
 void helper_wrpsr(CPUSPARCState *env, target_ulong new_psr)
 {
     if ((new_psr & PSR_CWP) >= env->nwindows) {
         cpu_raise_exception_ra(env, TT_ILL_INSN, GETPC());
     } else {
-        /* cpu_put_psr may trigger interrupts, hence BQL */
-        bql_lock();
 #ifndef CONFIG_USER_ONLY
         /*
          * Model two instructions of WRPSR latency for level 14 interrupt
@@ -182,7 +216,23 @@ void helper_wrpsr(CPUSPARCState *env, target_ulong new_psr)
             env->psrpil >= 14 && (new_psr & PSR_PIL) < (14 << 8)) {
             env->pil_delay = 2;
         }
+        /*
+         * The SS20 latches external requests on changes to the IRQ
+         * lines. cpu_check_irqs() selects the highest pending line
+         * independently of PIL and ET. WRPSR changes only local state
+         * and exits the TB, so the next interrupt check sees the new
+         * mask without taking the BQL on every priority change.
+         */
+        if (env->ss20_smp) {
+            if (env->psrpil == 15 && env->psret &&
+                (new_psr & (PSR_PIL | PSR_ET)) == PSR_ET) {
+                ss20_poll_yield(env);
+            }
+            cpu_put_psr_raw(env, new_psr);
+            return;
+        }
 #endif
+        bql_lock();
         cpu_put_psr(env, new_psr);
         bql_unlock();
     }

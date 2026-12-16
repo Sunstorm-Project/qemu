@@ -183,6 +183,27 @@ static const VMStateInfo vmstate_cwp = {
     .put = put_cwp,
 };
 #else
+static bool mxcc_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+
+    return cpu->env.ss20_smp && cpu->env.def.mxcc_version;
+}
+
+static const VMStateDescription vmstate_mxcc = {
+    .name = "cpu/ss20-mxcc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mxcc_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(env.mxcc.tags, SPARCCPU, 8192),
+        VMSTATE_UINT32_2DARRAY(env.mxcc.data, SPARCCPU, 128, 4),
+        VMSTATE_UINT32_2DARRAY(env.mxcc.insn, SPARCCPU, 64, 5),
+        VMSTATE_INT64_ARRAY(env.mxcc.stream_end, SPARCCPU, 2),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static bool iccr_needed(void *opaque)
 {
     SPARCCPU *cpu = opaque;
@@ -388,6 +409,7 @@ const VMStateDescription vmstate_sparc_cpu = {
         &vmstate_pil_delay,
         &vmstate_xcall,
         &vmstate_iccr,
+        &vmstate_mxcc,
         NULL
     },
 #endif

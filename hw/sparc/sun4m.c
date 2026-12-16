@@ -1043,6 +1043,16 @@ static uint64_t ss20_mxcc_read(void *opaque, hwaddr addr, unsigned size)
     CPUSPARCState *env = opaque;
 
     switch (addr) {
+    case 0x100:
+    case 0x200:
+        return sparc_mxcc_stream_status(env, addr == 0x200) >> 32;
+    case 0x104:
+    case 0x204:
+        return (uint32_t)qatomic_read(&env->mxccregs[addr == 0x204]);
+    case 0x300:
+        return qatomic_read(&env->mxccregs[2]) >> 32;
+    case 0x304:
+        return (uint32_t)qatomic_read(&env->mxccregs[2]);
     case 0xa04:
         return (uint32_t)qatomic_read(&env->mxccregs[3]);
     case 0xf04:

@@ -267,6 +267,9 @@ struct CPUTLBEntryFull {
             uint8_t shareability;
             bool guarded;
         } arm;
+        struct {
+            bool cacheable;  /* SRMMU PTE C bit */
+        } sparc;
     } extra;
 };
 

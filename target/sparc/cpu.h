@@ -192,6 +192,9 @@ enum {
 #define FSR_FCC2_SHIFT    34
 #define FSR_FCC3_SHIFT    36
 
+/* The SS20 maps 512 KiB of firmware in boot mode. */
+#define SS20_PROM_MASK 0x7ffffU
+
 /* MMU */
 #define MMU_E     (1<<0)
 #define MMU_NF    (1<<1)
@@ -234,6 +237,8 @@ typedef struct sparc_def_t {
     uint32_t mmu_sfsr_mask;
     uint32_t mmu_trcr_mask;
     uint32_t mxcc_version;
+    uint8_t mxcc_mhz;
+    uint8_t mbus_mhz;
     bool hypersparc;
     uint32_t features;
     uint32_t nwindows;
@@ -478,7 +483,29 @@ struct CPUArchState {
     uint32_t xcall_depth;  /* trap nesting inside an SS20 cross-call */
     uint32_t iccr;  /* HyperSPARC instruction cache control (ASR 31) */
     uint32_t prom_insns;
+    uint32_t prom_progress; /* paced instructions in completed batches */
+    uint32_t prom_caller;  /* SS20 shadow image limit, zero outside a call */
     int64_t prom_deadline;
+    /* Per-vCPU SS20 scheduling hints, cleared on reset. */
+    uint32_t prom_frame;
+    uint32_t prom_mailbox; /* OpenBoot CPU discovery progress */
+    int64_t prom_mailbox_deadline;
+    uint32_t prom_poll_pc;
+    uint32_t prom_poll_count;
+    uint32_t poll_sp;
+    uint32_t poll_link;
+    uint32_t poll_count;
+#ifndef CONFIG_USER_ONLY
+    /* Timing metadata only. RAM remains authoritative for all CPUs. */
+    struct {
+        uint64_t tags[8192];  /* 1 MiB, 128-byte blocks, 4 sectors each */
+        uint32_t data[128][4];
+        uint32_t insn[64][5]; /* paired 32-byte sectors */
+        int64_t stream_end[2];
+        int64_t deadline;
+        uint32_t cost_ns;
+    } mxcc;
+#endif
 #endif
     uint32_t psrpil;   /* interrupt blocking level */
     uint32_t pil_in;   /* incoming interrupt level bitmap */
@@ -544,6 +571,7 @@ struct CPUArchState {
         uint32_t va_page; /* VA & ~0xFFF, or 0 if invalid */
         hwaddr   pa_page; /* PA & ~0xFFF */
     } dcache_overlay[SPARC_DCACHE_WAYS];
+    bool dcache_overlay_populated;
 #endif
     float_status fp_status;
 #if defined(TARGET_SPARC64)
@@ -641,6 +669,7 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev);
 void dump_mmu(CPUSPARCState *env);
 
 #if !defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
+uint64_t sparc_mxcc_stream_status(CPUSPARCState *env, unsigned index);
 int sparc_cpu_memory_rw_debug(CPUState *cpu, vaddr addr,
                               uint8_t *buf, size_t len, bool is_write);
 #endif
@@ -780,6 +809,7 @@ trap_state* cpu_tsptr(CPUSPARCState* env);
 #define TB_FLAG_FP_PENDING   (1 << 9)
 #define TB_FLAG_VAC_INSN     (1 << 10)
 #define TB_FLAG_PIL_DELAY_SHIFT 11
+#define TB_FLAG_PIL_DELAY_MASK (3 << TB_FLAG_PIL_DELAY_SHIFT)
 #define TB_FLAG_ASI_SHIFT    24
 
 static inline bool tb_fpu_enabled(int tb_flags)
