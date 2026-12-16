@@ -183,6 +183,42 @@ static const VMStateInfo vmstate_cwp = {
     .put = put_cwp,
 };
 #else
+static bool iccr_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+
+    return cpu->env.def.hypersparc;
+}
+
+static const VMStateDescription vmstate_iccr = {
+    .name = "cpu/hypersparc-iccr",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = iccr_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.iccr, SPARCCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool pil_delay_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+
+    return cpu->env.pil_delay != 0;
+}
+
+static const VMStateDescription vmstate_pil_delay = {
+    .name = "cpu/ss20-pil-delay",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = pil_delay_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.pil_delay, SPARCCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static bool xcall_needed(void *opaque)
 {
     SPARCCPU *cpu = opaque;
@@ -349,7 +385,9 @@ const VMStateDescription vmstate_sparc_cpu = {
 #ifndef TARGET_SPARC64
     .subsections = (const VMStateDescription * const []) {
         &vmstate_fq,
+        &vmstate_pil_delay,
         &vmstate_xcall,
+        &vmstate_iccr,
         NULL
     },
 #endif

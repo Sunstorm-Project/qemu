@@ -19,7 +19,9 @@ PROM bytes on both buses, exercises a private card ROM override and
 checks that the SS-20 rejects TCX. The synthetic SS-20 check expects
 only the boot processor by default. With OpenBoot SMP it checks the
 secondary CPUs stay parked until the primary withdraws and restores
-the MBus grants, then verifies module IDs 8–11.
+the MBus grants, then verifies module IDs 8–11. The RT625 probes check the module ID
+and cache fields after a PCR write, masked ICCR readback on all four
+processors and the direction of a 32-byte block copy.
 The SS-2 tests cover reset, cache, SCSI, GX drawing and codec behavior.
 
 ## Private media checks
@@ -34,7 +36,9 @@ The SS-2 tests cover reset, cache, SCSI, GX drawing and codec behavior.
 * SS-20: run `python3 local-dev/check-ss20-rom.py /path/to/ss20.rom`
   to check the original BIOS path and invalid-ROM rejection. Run
   `python3 local-dev/check-ss20-boot.py "$QEMU_SPARC" /path/to/ss20.rom`
-  to check repeated diskless boots. This reports failures on a stall or
+  to check repeated diskless boots. Repeat with
+  `--cpu Ross-HyperSparc-RT625 --runs 8` to verify the RT625 banner.
+  Use `--runs 18 --parallel 6` to stress startup. The script flags a stall or
   incorrect CPU count. A banner alone cannot verify Solaris startup.
   Then follow the [launcher guide](local-dev/README.md#sparcstation-20-mp).
   Check the firmware CPU count before continuing. In Solaris 7, use
@@ -43,18 +47,26 @@ The SS-2 tests cover reset, cache, SCSI, GX drawing and codec behavior.
   confirm bindings with `pbind -q`, then stop the workers. Check host
   process CPU time separately from the guest utilization counters.
 
-On Apple Silicon, stock OpenBoot 2.25 reported three CPUs for the
-three-CPU control and four CPUs for all eight sequential four-CPU cold
-boots. With concurrent test guests, six of eight four-CPU boots reached
-the banner within 45 seconds. The other two timed out. An overlapping
-Solaris load run also timed out before reaching the workers.
+### SS-20 results on Apple Silicon
 
-The stock-ROM graphical test reached the CDE front panel on the GX
-framebuffer. In a separate run with the graphical test stopped, Solaris 7
-reported four online SuperSPARC-II processors. With one worker bound to
-each CPU, all four were below 10% idle for six samples. QEMU process CPU
-time divided by wall time averaged 3.89 host cores during the load. The
-guest synchronized its disks and returned to OpenBoot.
+With the stock 2.25 ROM, the RT625 three-CPU control reported three
+processors. All eight sequential four-CPU boots reported four RT625s.
+In a separate stress test with six concurrent guests and a 25-second
+banner deadline, SuperSPARC-II reached four CPUs in 13 of 18 boots
+before the timer and ROM pacing changes and 18 of 18 afterward.
+HyperSPARC reached four CPUs in 17 of 18 boots. One timed out.
+The standard check above allows 45 seconds.
+
+In separate Solaris 7 runs with private disk overlays, both models
+reported four online processors. With one worker bound to each CPU,
+all four were busy for six samples. QEMU process CPU time divided
+by wall time averaged 3.90 host cores for RT625 and 3.84 for
+SuperSPARC-II. Both guests synced their disks and returned to OpenBoot.
+These measurements indicate concurrency. They do not compare guest
+instruction throughput or establish hardware clock rates.
+
+Both CPU models reached the CDE front panel with the stock ROM
+on the GX framebuffer.
 
 ## Known limits
 

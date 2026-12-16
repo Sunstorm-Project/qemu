@@ -59,13 +59,19 @@ cp qemu-system-sparc ../local-dev/bin/
 Build this fork for `sparc-softmmu` and supply a stock SS20 OpenBoot 2.25
 ROM and a writable directory of SS20-compatible Solaris 7 qcow2 disks.
 The serial launcher uses SCSI targets 3 (root), 4 (usr), and 1 (export).
-It cold-boots four TI SuperSPARC-II processors with 512 MiB and multithreaded
+By default it cold-boots four TI SuperSPARC-II processors with 512 MiB and multithreaded
 TCG. Networking is isolated. Use a private overlay for each disk.
 
 ```sh
 python3 local-dev/check-ss20.py /path/to/qemu-system-sparc
 python3 local-dev/ss20.py --qemu /path/to/qemu-system-sparc /path/to/ss20.rom /path/to/disks
 ```
+
+Use `--cpu Ross-HyperSparc-RT625` for a four-processor ROSS HyperSPARC
+system. Cold boot with `--snapshot` when trying a new CPU on existing disks.
+OpenBoot should report `4 X RT625`. The model implements the module ID,
+cache control register and block operations used by Solaris. Firmware MHz
+estimates depend on host scheduling and do not represent a speed grade.
 
 Add `--prompt` to stop at OpenBoot, for example to enter `boot disk3 -rv`.
 Check `psrinfo -v` and `mpstat 2 4` in Solaris. Halt the guest before
@@ -74,7 +80,10 @@ exiting QEMU with Ctrl-A then X. Firmware settings are temporary.
 With `openboot-smp=on`, the boot processor releases the secondary CPUs
 when it restores their MBus arbitration grants. Each CPU sees its own
 MBus module ID. QEMU paces execution from ROM and queues a second level-15
-cross-call while the first handler is active. Execution from RAM still
+cross-call while the first handler is active. When WRPSR unmasks the
+level 14 timer, QEMU allows two instructions for the new mask to take
+effect. This lets OpenBoot rearm the timer during CPU calibration.
+Execution from RAM still
 uses multithreaded TCG. The default reset behavior stays unchanged.
 
 The launcher checks the SHA-256 digest of OpenBoot 2.25 and passes the

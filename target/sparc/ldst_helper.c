@@ -594,8 +594,8 @@ static uint64_t leon3_cache_control_ld(CPUSPARCState *env, target_ulong addr,
 /*
  * Bound ROM fetch throughput so a polling CPU cannot exhaust the
  * firmware's interprocessor timeout within one host scheduling slice.
- * Use a 50 MIPS effective PROM rate, not a CPU frequency claim. Batch
- * about 82 us at a time and allow at most 100 us of catch-up after a
+ * Use a 10 MIPS effective PROM rate, not a CPU frequency claim. Batch
+ * about 410 us at a time and allow at most 100 us of catch-up after a
  * deschedule. RAM execution and hardware clocks are unchanged.
  */
 void helper_ss20_boot_clock(CPUSPARCState *env, void *opaque)
@@ -612,7 +612,7 @@ void helper_ss20_boot_clock(CPUSPARCState *env, void *opaque)
     }
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     env->prom_deadline = MAX(now - 100000, env->prom_deadline) +
-                         20 * env->prom_insns;
+                         100 * env->prom_insns;
     env->prom_insns = 0;
     if (env->prom_deadline > now) {
         g_usleep((env->prom_deadline - now) / 1000);
@@ -1191,8 +1191,14 @@ void helper_st_asi(CPUSPARCState *env, target_ulong addr, uint64_t val,
             oldreg = env->mmuregs[reg];
             switch (reg) {
             case 0: /* Control Register */
-                env->mmuregs[reg] = (env->mmuregs[reg] & 0xff000000) |
-                    (val & 0x00ffffff);
+                if (env->def.hypersparc) {
+                    /* Preserve module ID, cache size and implementation. */
+                    env->mmuregs[reg] = (oldreg & 0xff079000) |
+                                        (val & 0x00386d03);
+                } else {
+                    env->mmuregs[reg] = (oldreg & 0xff000000) |
+                                        (val & 0x00ffffff);
+                }
                 {
                     static int mmuctrl_trace_count;
                     if (mmuctrl_trace_count < 200) {

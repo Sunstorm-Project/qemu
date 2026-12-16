@@ -15,8 +15,8 @@ Choosing a workstation
   See the `SS-2 setup guide <local-dev/SS2.md>`_.
 * **SS-4** — Solaris 7, TCX by default. See the
   `installation and boot scripts <local-dev/README.md>`_.
-* **SS-20** — Solaris 7, four SuperSPARC-II processors, 512 MiB RAM
-  and a 1152×900 GX console. See the `SS-20 setup guide
+* **SS-20** — Solaris 7, four SuperSPARC-II or HyperSPARC RT625 CPUs,
+  512 MiB RAM and a 1152×900 GX console. See the `SS-20 setup guide
   <local-dev/README.md#sparcstation-20-mp>`_.
 
 Choose one card with ``-vga``. The GX model is a revision 8 CG6.
@@ -38,7 +38,8 @@ With QEMU's build dependencies installed, run from the source directory::
     python3 local-dev/ss20.py --qemu ./build/qemu-system-sparc \
         --display sdl --snapshot /path/to/ss20.rom /path/to/ss20-disks
 
-The SS-20 launcher expects OpenBoot 2.25 and prepared root, usr and
+Add ``--cpu Ross-HyperSparc-RT625`` to select HyperSPARC. The default is
+SuperSPARC-II. The SS-20 launcher expects OpenBoot 2.25 and prepared root, usr and
 export qcow2 disks. It verifies the stock ROM and passes its path
 directly to QEMU. SMP startup is experimental. OpenBoot may stall or
 detect fewer than four CPUs. The example discards disk writes on exit.

@@ -1907,6 +1907,17 @@ static void gen_ld_asi(DisasContext *dc, DisasASI *da, TCGv dst, TCGv addr)
 
 static void gen_st_asi(DisasContext *dc, DisasASI *da, TCGv src, TCGv addr)
 {
+#ifndef TARGET_SPARC64
+    /*
+     * RT625 instruction cache flushes overlap LEON MMU ASIs. TCG
+     * maintains code coherence on writes. Keep privilege traps intact.
+     */
+    if (dc->def->hypersparc && da->type != GET_ASI_EXCP &&
+        ((da->asi >= ASI_M_IFLUSH_PAGE && da->asi <= ASI_M_IFLUSH_USER) ||
+         da->asi == ASI_M_FLUSH_IWHOLE)) {
+        return;
+    }
+#endif
     switch (da->type) {
     case GET_ASI_EXCP:
         break;
@@ -1931,7 +1942,9 @@ static void gen_st_asi(DisasContext *dc, DisasASI *da, TCGv src, TCGv addr)
     case GET_ASI_BCOPY:
         assert(TARGET_LONG_BITS == 32);
         /*
-         * Copy 32 bytes from the address in SRC to ADDR.
+         * On RT625 the effective address is the source and the data
+         * register supplies the destination. Other models keep their
+         * existing block-copy convention.
          *
          * From Ross RT625 hyperSPARC manual, section 4.6:
          * "Block Copy and Block Fill will work only on cache line boundaries."
@@ -1951,8 +1964,10 @@ static void gen_st_asi(DisasContext *dc, DisasASI *da, TCGv src, TCGv addr)
             TCGv daddr = tcg_temp_new();
             TCGv_i128 tmp = tcg_temp_new_i128();
 
-            tcg_gen_andi_tl(saddr, src, -32);
-            tcg_gen_andi_tl(daddr, addr, -32);
+            bool ross = dc->def->hypersparc;
+
+            tcg_gen_andi_tl(saddr, ross ? addr : src, -32);
+            tcg_gen_andi_tl(daddr, ross ? src : addr, -32);
             tcg_gen_qemu_ld_i128(tmp, saddr, da->mem_idx, mop);
             tcg_gen_qemu_st_i128(tmp, daddr, da->mem_idx, mop);
             tcg_gen_addi_tl(saddr, saddr, 16);
@@ -2566,6 +2581,7 @@ static int extract_qfpreg(DisasContext *dc, int x)
 #define avail_ALL(C)      true
 #ifdef TARGET_SPARC64
 # define avail_32(C)      false
+# define avail_ICCR(C)    false
 # define avail_ASR17(C)   false
 # define avail_CASA(C)    true
 # define avail_DIV(C)     true
@@ -2583,6 +2599,7 @@ static int extract_qfpreg(DisasContext *dc, int x)
 # define avail_VIS4(C)    ((C)->def->features & CPU_FEATURE_VIS4)
 #else
 # define avail_32(C)      true
+# define avail_ICCR(C)    ((C)->def->hypersparc)
 # define avail_ASR17(C)   ((C)->def->features & CPU_FEATURE_ASR17)
 # define avail_CASA(C)    ((C)->def->features & CPU_FEATURE_CASA)
 # define avail_DIV(C)     ((C)->def->features & CPU_FEATURE_DIV)
@@ -2957,6 +2974,14 @@ static bool do_rd_special(DisasContext *dc, bool priv, int rd,
     gen_store_gpr(dc, rd, func(dc, gen_dest_gpr(dc, rd)));
     return advance_pc(dc);
 }
+
+static TCGv do_rdiccr(DisasContext *dc, TCGv dst)
+{
+    tcg_gen_ld_tl(dst, tcg_env, env32_field_offsetof(iccr));
+    return dst;
+}
+
+TRANS(RDICCR, ICCR, do_rd_special, supervisor(dc), a->rd, do_rdiccr)
 
 static TCGv do_rdy(DisasContext *dc, TCGv dst)
 {
@@ -3374,6 +3399,16 @@ static bool do_wr_special(DisasContext *dc, arg_r_r_ri *a, bool priv,
     func(dc, src);
     return advance_pc(dc);
 }
+
+static void do_wriccr(DisasContext *dc, TCGv src)
+{
+    TCGv value = tcg_temp_new();
+
+    tcg_gen_andi_tl(value, src, 3);
+    tcg_gen_st_tl(value, tcg_env, env32_field_offsetof(iccr));
+}
+
+TRANS(WRICCR, ICCR, do_wr_special, a, supervisor(dc), do_wriccr)
 
 static void do_wry(DisasContext *dc, TCGv src)
 {
@@ -5859,6 +5894,15 @@ static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         gen_helper_sun4c_fetch(tcg_env, tcg_constant_tl(dc->pc),
                                tcg_constant_i32(ram_insn),
                                tcg_constant_i32(insn));
+    }
+#endif
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+    unsigned delay = (dc->base.tb->flags >> TB_FLAG_PIL_DELAY_SHIFT) & 3;
+
+    if (delay) {
+        dc->base.max_insns = 1;
+        tcg_gen_st_i32(tcg_constant_i32(delay - 1), tcg_env,
+                       offsetof(CPUSPARCState, pil_delay));
     }
 #endif
     dc->base.pc_next += 4;

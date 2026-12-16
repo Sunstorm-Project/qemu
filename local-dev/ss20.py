@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 
 
+CPU_MODELS = ('TI-SuperSparc-50', 'TI-SuperSparc-60', 'TI-SuperSparc-II',
+              'TI-SuperSparc-51', 'Ross-HyperSparc-RT625')
 ROM_SHA256 = '7a0ab6f299dcc6d72a33d119a7d7737ac0910c328ad6ffc68bd2605add1bcb43'
 
 
@@ -67,7 +69,7 @@ def main():
     parser.add_argument('--qemu', default='qemu-system-sparc')
     parser.add_argument('--prompt', action='store_true', help='stop at the OpenBoot prompt')
     parser.add_argument('--cpu', default='TI-SuperSparc-II',
-                        choices=['TI-SuperSparc-' + x for x in ('50', '60', 'II', '51')])
+                        choices=CPU_MODELS)
     parser.add_argument('--display', default='none', choices=['none', 'cocoa', 'sdl', 'gtk'])
     parser.add_argument('--snapshot', action='store_true', help='discard disk writes on exit')
     parser.add_argument('--gx-rom', type=Path, help='override the GX FCode file')

@@ -75,6 +75,11 @@ static void sparc_cpu_reset_hold(Object *obj, ResetType type)
 #else
     env->mmuregs[0] &= ~(MMU_E | MMU_NF);
     env->mmuregs[0] |= env->def.mmu_bm;
+    if (env->def.hypersparc) {
+        /* RT625 PCR reports a 256 KiB cache and the module ID. */
+        env->mmuregs[0] = env->def.mmu_version | env->def.mmu_bm |
+                          0x1000 | ((8 + cs->cpu_index) << 15);
+    }
 #endif
     env->pc = 0;
     env->npc = env->pc + 4;
@@ -106,6 +111,9 @@ static bool sparc_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
                     return false;
                 }
                 pil = 31 - clz32(pending);
+            }
+            if (type == TT_EXTINT && pil == 14 && env->pil_delay) {
+                return false;
             }
 #endif
             if (type != TT_EXTINT || cpu_pil_allowed(env, pil)) {
@@ -418,6 +426,20 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
         .features = CPU_DEFAULT_FEATURES,
+    },
+    {
+        .name = "Ross-HyperSparc-RT625",
+        .iu_version = 0x1e000000,
+        .fpu_version = 0,
+        .mmu_version = 0x17000000,
+        .mmu_bm = 0x00004000,
+        .mmu_ctpr_mask = 0xffffffc0,
+        .mmu_cxr_mask = 0x00000fff,
+        .mmu_sfsr_mask = 0x00016fff,
+        .mmu_trcr_mask = 0xffffffff,
+        .nwindows = 8,
+        .features = CPU_DEFAULT_FEATURES,
+        .hypersparc = true,
     },
     {
         .name = "TI-MicroSparc-I",
@@ -784,6 +806,7 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
             flags |= TB_FLAG_VAC_INSN;
         }
     }
+    flags |= (env->pil_delay & 3) << TB_FLAG_PIL_DELAY_SHIFT;
     if (env->sun4c && env->sun4c->fp_pending) {
         flags |= TB_FLAG_FP_PENDING;
     }

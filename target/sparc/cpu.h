@@ -234,6 +234,7 @@ typedef struct sparc_def_t {
     uint32_t mmu_sfsr_mask;
     uint32_t mmu_trcr_mask;
     uint32_t mxcc_version;
+    bool hypersparc;
     uint32_t features;
     uint32_t nwindows;
     uint32_t maxtl;
@@ -473,7 +474,9 @@ struct CPUArchState {
     int      psrs;     /* supervisor mode (extracted from PSR) */
     int      psrps;    /* previous supervisor mode */
     int      psret;    /* enable traps */
+    uint32_t pil_delay;
     uint32_t xcall_depth;  /* trap nesting inside an SS20 cross-call */
+    uint32_t iccr;  /* HyperSPARC instruction cache control (ASR 31) */
     uint32_t prom_insns;
     int64_t prom_deadline;
 #endif
@@ -776,6 +779,7 @@ trap_state* cpu_tsptr(CPUSPARCState* env);
 #define TB_FLAG_FSR_QNE      (1 << 8)
 #define TB_FLAG_FP_PENDING   (1 << 9)
 #define TB_FLAG_VAC_INSN     (1 << 10)
+#define TB_FLAG_PIL_DELAY_SHIFT 11
 #define TB_FLAG_ASI_SHIFT    24
 
 static inline bool tb_fpu_enabled(int tb_flags)

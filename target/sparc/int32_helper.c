@@ -214,6 +214,7 @@ void sparc_cpu_do_interrupt(CPUState *cs)
     env->regwptr[10] = env->npc;
     env->psrps = env->psrs;
     env->psrs = 1;
+    env->pil_delay = 0;
     env->tbr = (env->tbr & TBR_BASE_MASK) | (intno << 4);
     env->pc = env->tbr;
     env->npc = env->pc + 4;

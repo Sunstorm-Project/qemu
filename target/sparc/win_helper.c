@@ -172,6 +172,17 @@ void helper_wrpsr(CPUSPARCState *env, target_ulong new_psr)
     } else {
         /* cpu_put_psr may trigger interrupts, hence BQL */
         bql_lock();
+#ifndef CONFIG_USER_ONLY
+        /*
+         * Model two instructions of WRPSR latency for level 14 interrupt
+         * delivery on SS20. OpenBoot unmasks the processor timer and
+         * rearms it within this window, even if the host deschedules us.
+         */
+        if (env->ss20_smp && env->psret && (new_psr & PSR_ET) &&
+            env->psrpil >= 14 && (new_psr & PSR_PIL) < (14 << 8)) {
+            env->pil_delay = 2;
+        }
+#endif
         cpu_put_psr(env, new_psr);
         bql_unlock();
     }
