@@ -69,7 +69,12 @@ without a vendor ROM.
 Set SS2_ROM, QEMU_NVRAM_FILE and QEMU_SPARC as above. Run
 `python3 local-dev/ss2-post-test.py` to check a cold start and two QMP
 resets. The test waits for a fresh OpenBoot banner and boot attempt on
-each pass and attaches no disk. The serial-only console can report missing
+each pass and attaches no disk. It verifies both timer interrupts in
+the CPU trace and the installed memory in each banner. Run with
+`--ram 16` and `--ram 32` to exercise empty onboard banks as well as
+the default 64 MiB configuration. Unpopulated banks in the onboard
+window ignore writes and return all ones during memory sizing.
+The serial-only console can report missing
 keyboard and screen devices. A POST failure or unexpected trap fails the test.
 
 The 64 KiB virtual cache has 32-byte lines. The synthetic smoke test checks

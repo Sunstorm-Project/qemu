@@ -20,7 +20,29 @@
 #include "system/system.h"
 #include "../display/sbus-gx.h"
 
+#define SS2_MAX_RAM (64 * MiB)
 #define ESCC_CLOCK 4915200
+
+/*
+ * The four onboard banks decode the entire 64 MiB RAM window. An empty
+ * bank reads as all ones and ignores writes. A bus timeout here would
+ * fault during parity probes before OpenBoot finishes sizing memory.
+ */
+static uint64_t ss2_empty_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return UINT64_MAX;
+}
+
+static void ss2_empty_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+}
+
+static const MemoryRegionOps ss2_empty_ops = {
+    .read = ss2_empty_read,
+    .write = ss2_empty_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+};
 
 typedef struct SS2Aux {
     MemoryRegion region;
@@ -98,7 +120,7 @@ static void ss2_init(MachineState *ms)
         error_report("SS-2 supports -vga cg6 or none");
         exit(1);
     }
-    if (!ms->firmware || ms->ram_size > 64 * MiB) {
+    if (!ms->firmware || ms->ram_size > SS2_MAX_RAM) {
         error_report("SS-2 requires -bios <SS2 ROM> and at most 64 MiB");
         exit(1);
     }
@@ -108,6 +130,13 @@ static void ss2_init(MachineState *ms)
     cpu->env.sun4c->ram_size = ms->ram_size;
     qemu_register_reset(ss2_reset, cpu);
     memory_region_add_subregion(get_system_memory(), 0, ms->ram);
+    if (ms->ram_size < SS2_MAX_RAM) {
+        MemoryRegion *empty = g_new(MemoryRegion, 1);
+
+        memory_region_init_io(empty, NULL, &ss2_empty_ops, NULL,
+                              "ss2.empty-ram", SS2_MAX_RAM - ms->ram_size);
+        memory_region_add_subregion(get_system_memory(), ms->ram_size, empty);
+    }
     cpu->env.prom_addr = 0x16000000;
     sun4_prom_init(cpu->env.prom_addr, ms->firmware, false);
     qemu_irq serial_irq = sun4c_intctl_init(cpu, 0x13000000, 0x15000000);
@@ -217,7 +246,7 @@ static void ss2_class_init(MachineClass *mc)
     mc->init = ss2_init;
     mc->block_default_type = IF_SCSI;
     mc->default_ram_id = "sun4c.ram";
-    mc->default_ram_size = 64 * MiB;
+    mc->default_ram_size = SS2_MAX_RAM;
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("Cypress-CY7C601");
 }
 
